@@ -4,9 +4,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { create, verify } = require('./manifest.cjs');
+const { create, verify, routeCacheData } = require('./manifest.cjs');
 const { makeInfo, checkInfo } = require('./artifact.cjs');
-const { apiOf, checkNew, checkDump, switchCore, commitCore, rollbackCore, API, API_BASE, RELEASE_BASE, SAFE } = require('./switch.cjs');
+const { apiOf, checkNew, checkDump, fingerprint, switchCore, commitCore, rollbackCore, API, API_BASE, RELEASE_BASE, SAFE, OLD_FP } = require('./switch.cjs');
 const SHA = '1234567' + 'a'.repeat(33);
 test('artifact source commit, build run, manifest and archive bytes must all match', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lw-web-artifact-'));
@@ -114,8 +114,8 @@ test('two-entry dump exact roles/env and autorestart checked', () => {
   assert.throws(() => checkDump([api(), front()], SHA, false));
 });
 test('existing frontend dump fingerprint is accepted and unexpected path refused', () => {
-  const previous = { name: 'labwise-web-d717aa5', pm_exec_path: '/home/ec2-user/labwise-frontend-releases/d717aa5/dist/server.js',
-    pm_cwd: '/home/ec2-user/labwise-frontend-releases/d717aa5/dist' };
+  const previous = { name: 'labwise-web-7377c5c', pm_exec_path: '/home/ec2-user/labwise-frontend-releases/7377c5c/dist/server.js',
+    pm_cwd: '/home/ec2-user/labwise-frontend-releases/7377c5c/dist' };
   checkDump([api(), previous], SHA, false);
   previous.pm_cwd = '/unexpected'; assert.throws(() => checkDump([api(), previous], SHA, false));
 });
@@ -176,8 +176,8 @@ test('current backend name cannot disguise an older executable',()=>{
   const row=api();row.pm2_env.pm_exec_path=API_BASE+'/releases/a5ec5ca/dist/main.js';
   assert.throws(()=>apiOf([row]));assert.throws(()=>checkDump([row,front()],SHA,true));
 });
-test('prior frontend is exactly d717aa5 and an older valid-looking release is refused',()=>{
-  const previous={name:'labwise-web-d717aa5',pm_exec_path:RELEASE_BASE+'/d717aa5/dist/server.js',pm_cwd:RELEASE_BASE+'/d717aa5/dist'};
+test('prior frontend is exactly 7377c5c and an older valid-looking release is refused',()=>{
+  const previous={name:'labwise-web-7377c5c',pm_exec_path:RELEASE_BASE+'/7377c5c/dist/server.js',pm_cwd:RELEASE_BASE+'/7377c5c/dist'};
   checkDump([api(),previous],SHA,false);
   const legacy={name:'labwise-web-7c676bc',pm_exec_path:RELEASE_BASE+'/7c676bc/dist/server.js',pm_cwd:RELEASE_BASE+'/7c676bc/dist'};
   assert.throws(()=>checkDump([api(),legacy],SHA,false));
@@ -191,3 +191,149 @@ test('candidate build is manual and gates audit/security/types before canonical 
   let last=-1;for(const command of checks){const index=block.indexOf(command);assert(index>last);last=index;}
   assert(block.includes("if: inputs.operation == 'build'"));
 });
+
+// LW-20261214-001: previous frontend observed in production (LW-20261213-005, user-run read)
+const prev7377 = () => ({ name: 'labwise-web-7377c5c', pm_exec_path: RELEASE_BASE + '/7377c5c/dist/server.js', pm_cwd: RELEASE_BASE + '/7377c5c/dist' });
+test('previous frontend pin is the observed 7377c5c fingerprint df17a5383b14655a', () => {
+  assert.equal(OLD_FP, 'df17a5383b14655a');
+  assert.equal(fingerprint(prev7377()), OLD_FP);
+  checkDump([api(), prev7377()], SHA, false);
+});
+for (const [label, change] of [
+  ['the former d717aa5 pin', () => ({ name: 'labwise-web-d717aa5', pm_exec_path: RELEASE_BASE + '/d717aa5/dist/server.js', pm_cwd: RELEASE_BASE + '/d717aa5/dist' })],
+  ['a renamed process on the same files', row => ({ ...row, name: 'labwise-web-7377c5d' })],
+  ['the same name on another script', row => ({ ...row, pm_exec_path: RELEASE_BASE + '/7377c5c/dist/other.js' })],
+  ['the same name in another cwd', row => ({ ...row, pm_cwd: RELEASE_BASE + '/7377c5c' })],
+  ['the candidate itself', () => ({ name: 'labwise-web-1234567', pm_exec_path: RELEASE_BASE + '/1234567/dist/server.js', pm_cwd: RELEASE_BASE + '/1234567/dist' })],
+]) test('previous frontend fingerprint refuses ' + label, () => {
+  const row = change(prev7377());
+  assert.notEqual(fingerprint(row), OLD_FP);
+  assert.throws(() => checkDump([api(), row], SHA, false), /dump_previous/);
+});
+test('backend pin is unchanged by the frontend pin update', () => {
+  checkDump([api(), prev7377()], SHA, false);
+  for (const key of Object.keys(SAFE)) { const row = api(); row.pm2_env.env[key] = 'WRONG'; assert.throws(() => checkDump([row, prev7377()], SHA, false), /dump_api/); }
+  const moved = api(); moved.pm2_env.pm_cwd = '/elsewhere'; assert.throws(() => checkDump([moved, prev7377()], SHA, false), /dump_api/);
+});
+
+// LW-20261214-001: Next 16.4.6 route-cache boundary (server/lib/route-cache-key.js, incremental-cache/file-system-cache.js)
+const OWNER = 'a3'.repeat(32);
+const RC = 'dist/.next/server/route-cache/APP_PAGE/' + OWNER + '/$';
+const routeData = [RC + '/index.html', RC + '/index.meta', RC + '/index.rsc', RC + '/products/123.html', RC + '/products/123.rsc',
+  RC + '/index.segments/_tree.segment.rsc', RC + '/products/123.segments/products/$d$id/__PAGE__.segment.rsc'];
+test('route-cache APP_PAGE data names derived from Next are runtime data', () => {
+  for (const file of routeData) assert.equal(routeCacheData(file), true, file);
+});
+for (const file of [
+  RC + '/index.js', RC + '/index.cjs', RC + '/index.mjs', RC + '/index.json', RC + '/index.body', RC + '/index.html.tmp',
+  RC + '/index.html.1b4e28ba-2fa1-11d2-883f-0016d3cca427.tmp', RC + '/index.segments/_tree.rsc', RC + '/index.segments/_tree.segment.js',
+  RC + '/.segments/_tree.segment.rsc', RC + '.html', RC + '/', 'dist/.next/server/route-cache/APP_PAGE/' + OWNER + '/index.html',
+  'dist/.next/server/route-cache/APP_PAGE/' + OWNER + '/x/index.html',
+  'dist/.next/server/route-cache/APP_ROUTE/' + OWNER + '/$/sitemap.body', 'dist/.next/server/route-cache/PAGES/' + OWNER + '/$/index.html',
+  'dist/.next/server/route-cache/APP_PAGE/' + 'A3'.repeat(32) + '/$/index.html', 'dist/.next/server/route-cache/APP_PAGE/' + 'a3'.repeat(31) + '/$/index.html',
+  'dist/.next/server/route-cache/APP_PAGE/' + OWNER + 'ff/$/index.html', 'dist/.next/server/route-cache/index.html', 'dist/.next/server/route-cache/APP_PAGE/index.html',
+  'dist/server/route-cache/APP_PAGE/' + OWNER + '/$/index.html', 'x/dist/.next/server/route-cache/APP_PAGE/' + OWNER + '/$/index.html',
+]) test('route-cache boundary refuses ' + file.replace(OWNER, '<owner>'), () => {
+  assert.equal(routeCacheData(file), false);
+});
+function writeAt(root, file, text) { fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true }); fs.writeFileSync(path.join(root, file), text); }
+test('runtime accepts generated and regenerated route-cache data; upload stays strict', () => {
+  const root = fixture();
+  try {
+    writeAt(root, RC + '/index.html', 'build-seed');
+    const hash = create(root);
+    for (const file of routeData) writeAt(root, file, 'runtime-' + file);
+    assert.throws(() => verify(root, hash), /files_mismatch/);
+    assert.equal(verify(root, hash, true), 6);
+  } finally { fs.rmSync(root, { recursive: true }); }
+});
+test('strict upload refuses route-cache data that is not in the manifest', () => {
+  const root = fixture();
+  try { const hash = create(root); writeAt(root, RC + '/index.html', 'x'); assert.throws(() => verify(root, hash), /files_mismatch/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+for (const [label, file] of [['script beside route data', RC + '/index.js'], ['module beside route data', RC + '/chunk.mjs'],
+  ['unknown suffix', RC + '/index.txt'], ['leftover atomic temp file', RC + '/index.html.0f8fad5b-d9cb-469f-a165-70867728950e.tmp'],
+  ['route handler kind', 'dist/.next/server/route-cache/APP_ROUTE/' + OWNER + '/$/feed.body'], ['non-hash owner', 'dist/.next/server/route-cache/APP_PAGE/owner/$/index.html'],
+  ['server code next to the cache', 'dist/.next/server/route-cache/handler.js']])
+  test('runtime refuses ' + label + ' under route-cache', () => {
+    const root = fixture();
+    try { const hash = create(root); writeAt(root, RC + '/index.html', 'ok'); writeAt(root, file, 'x'); assert.throws(() => verify(root, hash, true), /files_mismatch/); }
+    finally { fs.rmSync(root, { recursive: true }); }
+  });
+test('runtime route-cache allowance does not hide tampered code or package files', () => {
+  for (const target of ['dist/server.js', 'dist/.next/BUILD_ID', 'dist/.next/static/app.js', 'dist/public/logo.svg', 'scripts/release/switch.cjs']) {
+    const root = fixture();
+    try { const hash = create(root); for (const file of routeData) writeAt(root, file, 'x'); fs.writeFileSync(path.join(root, target), 'tampered');
+      assert.throws(() => verify(root, hash, true), /files_mismatch/, target); }
+    finally { fs.rmSync(root, { recursive: true }); }
+  }
+});
+test('runtime tolerates a pinned route-cache seed disappearing but not missing code', () => {
+  const root = fixture();
+  try { writeAt(root, RC + '/index.html', 'seed'); const hash = create(root); fs.unlinkSync(path.join(root, RC + '/index.html'));
+    assert.equal(verify(root, hash, true), 6); fs.unlinkSync(path.join(root, 'dist/server.js')); assert.throws(() => verify(root, hash, true)); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+for (const at of ['owner', 'page']) test('runtime refuses a linked route-cache directory at the ' + at + ' level', () => {
+  const root = fixture(), outside = fixture();
+  try {
+    const hash = create(root); const dir = path.join(root, at === 'owner' ? 'dist/.next/server/route-cache/APP_PAGE/' + OWNER : RC);
+    fs.mkdirSync(path.dirname(dir), { recursive: true }); fs.symlinkSync(outside, dir, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(() => verify(root, hash, true), /link/);
+  } finally { fs.rmSync(root, { recursive: true }); fs.rmSync(outside, { recursive: true }); }
+});
+test('runtime refuses a symbolic link file inside route-cache', { skip: process.platform === 'win32' && 'file symlinks need privileges on Windows' }, () => {
+  const root = fixture();
+  try { const hash = create(root); fs.mkdirSync(path.join(root, RC), { recursive: true });
+    fs.symlinkSync(path.join(root, 'dist/server.js'), path.join(root, RC + '/index.html')); assert.throws(() => verify(root, hash, true), /link/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+
+// LW-20261214-001: recovery paths and safe stops
+test('automatic switch rollback restores without saving; explicit rollback saves the previous state', async () => {
+  const auto = ops(['checkNew']); const a = await switchCore(auto.proxy);
+  assert.equal(a.result, 'ROLLED_BACK'); assert.equal(a.saved, false);
+  assert(!auto.calls.some(x => x[0] === 'saveAndVerify')); assert(auto.calls.some(x => x[0] === 'dumpUnchanged'));
+  const manual = ops([]); const m = await rollbackCore(manual.proxy);
+  assert.equal(m.result, 'ROLLED_BACK'); assert.equal(m.saved, true);
+  assert.deepEqual(manual.calls.find(x => x[0] === 'saveAndVerify'), ['saveAndVerify', false]);
+  assert(!manual.calls.some(x => x[0] === 'dumpUnchanged'));
+});
+test('commit saves the candidate state; a later rollback restores from the backup before saving', async () => {
+  const c = ops([]); await commitCore(c.proxy);
+  assert.deepEqual(c.calls.find(x => x[0] === 'saveAndVerify'), ['saveAndVerify', true]);
+  const r = ops([]); await rollbackCore(r.proxy);
+  assert.deepEqual(r.calls.map(x => x[0]).slice(0, 3), ['preflight', 'backupValid', 'restoreOld']);
+});
+test('a held commit can still be rolled back from the kept backup', async () => {
+  const c = ops(['saveAndVerify']); const held = await commitCore(c.proxy);
+  assert.equal(held.result, 'COMMIT_HELD'); assert.equal(held.backupKept, true); assert.equal(held.saved, 'unknown');
+  const r = ops([]); assert.equal((await rollbackCore(r.proxy)).result, 'ROLLED_BACK');
+});
+for (const point of ['preflight', 'backupValid']) test('explicit rollback stops before touching processes on ' + point + ' failure', async () => {
+  const { calls, proxy } = ops([point]); await assert.rejects(rollbackCore(proxy));
+  assert(!calls.some(x => ['restoreOld', 'checkOld', 'saveAndVerify', 'stage'].includes(x[0])));
+});
+for (const point of ['restoreOld', 'checkOld', 'saveAndVerify']) test('explicit rollback failure is reported unrecovered with the backup kept: ' + point, async () => {
+  const { calls, proxy } = ops([point]); const result = await rollbackCore(proxy);
+  assert.equal(result.result, 'ROLLBACK_FAILED'); assert.equal(result.previousHealthy, false); assert.equal(result.backupKept, true);
+  assert(!calls.some(x => x[0] === 'stage'));
+});
+test('failure messages never reach the result objects', async () => {
+  for (const [core, fail] of [[switchCore, ['startNew', 'checkOld']], [commitCore, ['deleteOld']], [rollbackCore, ['checkOld']]]) {
+    const { proxy } = ops(fail); assert(!JSON.stringify(await core(proxy)).includes('PRIVATE_ERROR_SENTINEL'));
+  }
+});
+for (const [label, damage] of [['tampered server code', root => fs.writeFileSync(path.join(root, 'dist/server.js'), 'tampered')],
+  ['script beside route-cache data', root => writeAt(root, RC + '/index.js', 'x')], ['unknown file', root => writeAt(root, 'dist/.next/server/extra.bin', 'x')]])
+  test('runtime verification failure in preflight stops before processes are touched: ' + label, async () => {
+    const root = fixture();
+    try {
+      const hash = create(root); damage(root);
+      for (const core of [switchCore, rollbackCore, commitCore]) {
+        const { calls, proxy } = ops([]); proxy.preflight = async () => { calls.push(['preflight']); verify(root, hash, true); };
+        await assert.rejects(core(proxy)); assert.deepEqual(calls.map(x => x[0]), ['preflight']);
+      }
+    } finally { fs.rmSync(root, { recursive: true }); }
+  });

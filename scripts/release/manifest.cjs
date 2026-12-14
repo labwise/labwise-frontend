@@ -44,9 +44,23 @@ function create(root) {
   fs.writeFileSync(path.join(root, 'manifest.json'), body, { flag: 'wx' });
   return digest(body);
 }
+// Next 16.4.6 response cache (server/lib/route-cache-key.js, incremental-cache/file-system-cache.js):
+// scoped entries live at server/route-cache/<kind>/<sha256 of source route>/$<normalized page path>.
+// This app has App Router pages only, so only APP_PAGE data files are runtime-mutable:
+// <key>.html, <key>.meta, <key>.rsc and <key>.segments/<segment path>.segment.rsc.
+// Anything else there (scripts, unknown suffixes, other kinds, leftover .tmp files) stays pinned or refused.
+const ROUTE_CACHE_PAGE = /^dist\/\.next\/server\/route-cache\/APP_PAGE\/[0-9a-f]{64}\/\$(?:\/[^/]+)+$/;
+function routeCacheData(file) {
+  if (!ROUTE_CACHE_PAGE.test(file)) return false;
+  const key = file.slice('dist/.next/server/route-cache/APP_PAGE/'.length + 65);
+  const segments = key.indexOf('.segments/');
+  if (segments >= 0) return segments > 2 && /\.segment\.rsc$/.test(key);
+  return /\.(html|meta|rsc)$/.test(key);
+}
 function mutableCache(file) {
   return /^dist\/\.next\/cache\/(images|fetch-cache)\//.test(file) ||
-    (file.startsWith('dist/.next/server/app/') && /\.(html|rsc|meta|body)$/.test(file));
+    (file.startsWith('dist/.next/server/app/') && /\.(html|rsc|meta|body)$/.test(file)) ||
+    routeCacheData(file);
 }
 function verify(root, expected, runtime = false) {
   if (!/^[0-9a-f]{64}$/.test(expected)) throw new Error('hash_format');
@@ -62,7 +76,7 @@ function verify(root, expected, runtime = false) {
   if (JSON.stringify(keys) !== JSON.stringify(wanted) || keys.some(k => actual[k] !== manifest.files[k])) throw new Error('files_mismatch');
   return keys.length;
 }
-module.exports = { create, verify, digest, files, mutableCache };
+module.exports = { create, verify, digest, files, mutableCache, routeCacheData };
 if (require.main === module) {
   try {
     const [mode, input, hash] = process.argv.slice(2), root = path.resolve(input);

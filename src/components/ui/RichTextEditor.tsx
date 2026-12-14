@@ -52,18 +52,28 @@ export default function RichTextEditor({ value, onChange, onImageUpload, placeho
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
 
-  async function handleImageFile(file: File) {
+  // 고른 순서대로 한 장씩 올리고 넣는다. 한 장이 실패해도 나머지는 계속한다.
+  async function handleImageFiles(files: File[]) {
     if (!editor) return;
-    try {
-      let url: string;
-      if (onImageUpload) {
-        url = await onImageUpload(file);
-      } else {
-        url = URL.createObjectURL(file);
+    let failed = 0;
+    for (const file of files) {
+      try {
+        const url = onImageUpload ? await onImageUpload(file) : URL.createObjectURL(file);
+        // setImage는 현재 선택을 대체한다. 방금 넣은 이미지가 노드 선택으로 남아
+        // 다음 이미지가 그것을 덮어썼으므로, 선택의 끝 뒤에 넣는다.
+        editor
+          .chain()
+          .focus()
+          .insertContentAt(editor.state.selection.to, { type: 'image', attrs: { src: url } })
+          .run();
+      } catch {
+        failed += 1;
       }
-      editor.chain().focus().setImage({ src: url }).run();
-    } catch {
-      alert('이미지 업로드에 실패했습니다.');
+    }
+    if (failed > 0) {
+      alert(files.length > 1
+        ? `이미지 ${files.length}장 중 ${failed}장 업로드에 실패했습니다.`
+        : '이미지 업로드에 실패했습니다.');
     }
   }
 
@@ -130,11 +140,12 @@ export default function RichTextEditor({ value, onChange, onImageUpload, placeho
         ref={fileInputRef}
         type="file"
         accept="image/*"
+        multiple
         className="hidden"
         onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) handleImageFile(file);
+          const files = Array.from(e.target.files ?? []);
           e.target.value = '';
+          if (files.length > 0) handleImageFiles(files);
         }}
       />
     </div>
