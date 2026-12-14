@@ -68,6 +68,73 @@ async function switchCore(ops) {
     } catch { return { result: 'ROLLBACK_FAILED', previousHealthy: false, saved: 'unknown' }; }
   }
 }
+// Serial mode (LW-20261214-004), chosen only by the exact mode word 'switch-serial'. The previous frontend is
+// stopped before the unchanged 320MiB check, so the candidate never runs beside it (the parallel probe needs
+// that room while both run). From the moment stop is requested, an error, the forward deadline or a
+// catchable signal (ctl.interrupt) ends the forward path for good (ctl.gate.aborted) and starts one restore
+// bounded by ctl.restoreMs and judged by real health. A forward step still in flight is awaited for
+// ctl.settleMs; if it settles only during the restore, previous health is checked once more after it, so a
+// late start can never be reported as recovered. pm2 save is never called here.
+async function serialSwitchCore(ops, ctl) {
+  await ops.preflight();
+  await ops.backup();
+  const gate = ctl.gate;
+  let at = 'stop', settled = false;
+  const step = async (name, fn) => { if (gate.aborted) throw new Error('aborted'); at = name; await fn(); };
+  ctl.onStop();
+  const forward = (async () => {
+    await step('stop', () => ops.stopOld());
+    await step('capacity', () => ops.capacity());
+    await step('start', () => ops.startNew());
+    await step('check', () => ops.checkNew());
+    await step('stage', () => ops.stage('switched'));
+  })();
+  const tracked = forward.then(() => { settled = true; return { ok: true }; },
+    error => { settled = true; return { ok: false, cause: error && error.message === 'capacity_unreadable' ? 'capacity_unreadable' : at }; });
+  const first = await Promise.race([tracked, ctl.interrupt.then(why => ({ ok: false, cause: why === 'signal' ? 'signal' : 'deadline' }))]);
+  if (first.ok && !gate.aborted) return { result: 'SWITCHED', changed: true, saved: false, mode: 'serial' };
+  gate.aborted = true;
+  const cause = first.ok ? (ctl.reason === 'signal' ? 'signal' : 'deadline') : first.cause;
+  await Promise.race([tracked, ctl.wait(ctl.settleMs)]);
+  const settledBefore = settled;
+  const restore = (async () => {
+    await ops.restoreOld();
+    await ops.checkOld();
+    await ops.dumpUnchanged();
+    if (!settledBefore) {
+      await Promise.race([tracked, ctl.wait(ctl.settleMs)]);
+      if (!settled) throw new Error('forward_unsettled');
+      await ops.checkOld();
+    }
+    await ops.stage('rolledback');
+  })();
+  const outcome = await Promise.race([restore.then(() => 'ok', error => (error && error.message === 'forward_unsettled' ? 'forward_unsettled' : 'failed')),
+    ctl.wait(ctl.restoreMs).then(() => 'timeout')]);
+  if (outcome === 'ok') return { result: 'ROLLED_BACK', previousHealthy: true, saved: false, mode: 'serial', cause };
+  return { result: 'ROLLBACK_FAILED', previousHealthy: false, saved: 'unknown', mode: 'serial', cause, restore: outcome };
+}
+const MEM_FLOOR_KIB = 320 * 1024;
+// Exactly one "MemAvailable: <digits> kB" line, otherwise null (unreadable is not the same as low).
+function memAvailableKiB(text) {
+  const hits = String(text).split('\n').filter(line => line.startsWith('MemAvailable:'));
+  const m = hits.length === 1 && /^MemAvailable:\s+(\d{1,13}) kB\s*$/.exec(hits[0]);
+  return m ? Number(m[1]) : null;
+}
+// Serial capacity verdict after the previous frontend is stopped: unreadable and low are different failures.
+function checkCapacity(meminfo) {
+  const available = memAvailableKiB(meminfo);
+  if (available === null) throw new Error('capacity_unreadable');
+  if (available < MEM_FLOOR_KIB) throw new Error('capacity');
+}
+// Release state accepted by commit/rollback. Rollback alone also accepts the state an interrupted serial
+// switch can leave (previous stopped, candidate absent or not online) so the reviewed manual path can restore it.
+function releaseStateOk(rows, sha, mode) {
+  const fresh = newOf(rows, sha), old = oldOf(rows);
+  if (mode === 'rollback' && fresh.length === 0) return rows.length === 2 && old.length === 1 && pe(old[0]).status === 'stopped';
+  if (fresh.length !== 1 || ![2, 3].includes(rows.length) || old.length !== rows.length - 2 || (old.length && pe(old[0]).status !== 'stopped')) return false;
+  checkNew(fresh[0], sha, mode !== 'rollback');
+  return true;
+}
 async function commitCore(ops) {
   await ops.preflight();
   await ops.backupValid();
@@ -136,12 +203,15 @@ async function health(port, candidate) {
   if (candidate && (!home.includes('상품 찾기') || home.includes('10,000종') || !register.includes('min-w-0'))) throw new Error('wrong_screen');
 }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function retry(fn, attempts = 30) {
-  for (let i = 0; i < attempts; i++) { try { return await fn(); } catch { if (i === attempts - 1) throw new Error('health_timeout'); await sleep(500); } }
+async function retry(fn, attempts = 30, stop = () => false) {
+  for (let i = 0; i < attempts; i++) {
+    if (stop()) throw new Error('aborted');
+    try { return await fn(); } catch { if (stop()) throw new Error('aborted'); if (i === attempts - 1) throw new Error('health_timeout'); await sleep(500); }
+  }
 }
 async function run() {
   const [mode, sha, expected] = process.argv.slice(2);
-  if (!['preflight', 'switch', 'commit', 'rollback'].includes(mode) || !/^[0-9a-f]{40}$/.test(sha) || !/^[0-9a-f]{64}$/.test(expected)) throw new Error('usage');
+  if (!['preflight', 'switch', 'switch-serial', 'commit', 'rollback'].includes(mode) || !/^[0-9a-f]{40}$/.test(sha) || !/^[0-9a-f]{64}$/.test(expected)) throw new Error('usage');
   if (process.getuid() === 0 || os.userInfo().username !== 'ec2-user') throw new Error('user');
   const home = process.env.PM2_HOME || os.homedir() + '/.pm2';
   if (fs.realpathSync(home) !== home || !fs.lstatSync(home + '/rpc.sock').isSocket() || !fs.lstatSync(home + '/pub.sock').isSocket()) throw new Error('daemon');
@@ -163,7 +233,31 @@ async function run() {
   const pm2 = require(root);
   const call = (method, ...args) => new Promise((resolve, reject) => pm2[method](...args, (e, value) => e ? reject(new Error('pm2_operation')) : resolve(value)));
   let activeProbe;
+  const serial = mode === 'switch-serial';
+  // gate: set once the serial forward path is abandoned; shared retry loops then stop at their next turn.
+  const gate = { aborted: false };
+  let fireInterrupt;
+  const ctl = { gate, stopStarted: false, reason: null, settleMs: 15_000, restoreMs: 55_000,
+    interrupt: new Promise(resolve => { fireInterrupt = resolve; }),
+    wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    onStop() { ctl.stopStarted = true; } };
+  const interrupt = why => { if (ctl.reason) return; ctl.reason = why; gate.aborted = true; fireInterrupt(why); };
+  const quit = text => {
+    try { pm2.disconnect(); } catch {}
+    try { fs.rmdirSync(lock); } catch {}
+    process.stdout.write(text + '\n'); process.exit(2);
+  };
+  if (serial) {
+    // Before stop nothing has changed: stop with HOLD. After stop: restore through serialSwitchCore.
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => {
+      if (ctl.stopStarted) interrupt('signal'); else quit('{"result":"HOLD","reason":"signal","mode":"serial"}');
+    });
+    // Forward 150s + settle 15s + restore 55s stay below this, and this stays below the 4m ssh command timeout.
+    setTimeout(() => quit(ctl.stopStarted ? '{"result":"ROLLBACK_FAILED","previousHealthy":false,"saved":"unknown","mode":"serial","restore":"hard_deadline"}'
+      : '{"result":"HOLD","reason":"deadline","mode":"serial"}'), 228_000).unref();
+  }
   const timer = setTimeout(() => {
+    if (serial && ctl.stopStarted) { interrupt('deadline'); return; }
     if (activeProbe) activeProbe.kill('SIGTERM');
     pm2.disconnect();
     try { fs.rmdirSync(lock); } catch {}
@@ -188,7 +282,7 @@ async function run() {
     async preflight() {
       phase = 'preflight';
       const rows = await call('list');
-      if (mode === 'switch' || mode === 'preflight') {
+      if (mode === 'switch' || mode === 'switch-serial' || mode === 'preflight') {
         const api = apiOf(rows); apiPid = api.pid;
         const old = oldOf(rows);
         if (rows.length !== 2 || old.length !== 1 || pe(old[0]).status !== 'online' || newOf(rows, sha).length) throw new Error('previous_state');
@@ -198,14 +292,12 @@ async function run() {
         if (actualEnv(previous.pid).PORT !== '3001') throw new Error('previous_env');
         original = dumpFiles.map(file => privateRead(home + '/' + file));
         original.forEach(bytes => checkDump(JSON.parse(bytes), sha, false));
-        if (mode === 'switch' && fs.existsSync(backup)) throw new Error('backup_exists');
+        if ((mode === 'switch' || serial) && fs.existsSync(backup)) throw new Error('backup_exists');
         const disk = fs.statfsSync('/home/ec2-user');
         if (disk.bavail * disk.bsize < 512 * 1024 * 1024) throw new Error('disk_capacity');
       } else {
         state = readState(); apiPid = state.apiPid;
-        const fresh = newOf(rows, sha), old = oldOf(rows);
-        if (fresh.length !== 1 || ![2, 3].includes(rows.length) || old.length !== rows.length - 2 || (old.length && pe(old[0]).status !== 'stopped')) throw new Error('release_state');
-        checkNew(fresh[0], sha, true);
+        if (!releaseStateOk(rows, sha, mode)) throw new Error('release_state');
       }
       await checkedApi(rows);
       // Upload pins every file. Next.js later updates its documented ISR/image/fetch caches.
@@ -216,7 +308,7 @@ async function run() {
       phase = 'probe';
       if (listeners(3103).length) throw new Error('probe_port');
       const memory = fs.readFileSync('/proc/meminfo', 'utf8').match(/^MemAvailable:\s+(\d+) kB$/m);
-      if (!memory || Number(memory[1]) < 320 * 1024) throw new Error('probe_capacity');
+      if (!memory || Number(memory[1]) < MEM_FLOOR_KIB) throw new Error('probe_capacity');
       const probe = spawn(process.execPath, [rel + '/dist/server.js'], { cwd: rel + '/dist', stdio: 'ignore', env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=192', NODE_ENV: 'production', HOSTNAME: '127.0.0.1', PORT: '3103' } });
       activeProbe = probe;
       probe.on('error', () => {});
@@ -250,9 +342,21 @@ async function run() {
         checkDump(JSON.parse(data), sha, false);
       }
     },
-    async stopOld() { phase = 'stop_previous'; await checkedApi(await call('list')); await call('stop', state.previous.name); await retry(async () => { if (listeners(3001).length) throw new Error('port_busy'); }); },
+    async stopOld() {
+      phase = 'stop_previous'; await checkedApi(await call('list'));
+      if (gate.aborted) throw new Error('aborted');
+      await call('stop', state.previous.name);
+      await retry(async () => { if (listeners(3001).length) throw new Error('port_busy'); }, 30, () => gate.aborted);
+    },
+    async capacity() {
+      phase = 'capacity';
+      await checkedApi(await call('list'));
+      if (listeners(3001).length) throw new Error('port_busy');
+      checkCapacity(fs.readFileSync('/proc/meminfo', 'utf8'));
+    },
     async startNew() {
       phase = 'start_candidate';
+      if (gate.aborted) throw new Error('aborted');
       await call('start', { name: 'labwise-web-' + sha.slice(0, 7), script: rel + '/dist/server.js', cwd: rel + '/dist',
         autorestart: true, env: { NODE_ENV: 'production', HOSTNAME: '127.0.0.1', PORT: '3001' } });
     },
@@ -260,7 +364,7 @@ async function run() {
       const rows = await call('list'); await checkedApi(rows);
       const hits = newOf(rows, sha); if (hits.length !== 1) throw new Error('new_count');
       checkNew(hits[0], sha, true); portOwner(3001, hits[0].pid); await health(3001, true);
-    }); },
+    }, 30, () => gate.aborted); },
     async restoreOld() {
       phase = 'restore_previous';
       await ops.backupValid();
@@ -311,17 +415,20 @@ async function run() {
     let result;
     if (mode === 'preflight') { await ops.preflight(); result = { result: 'PREFLIGHT_OK', backendUnchanged: true }; }
     else if (mode === 'switch') result = await switchCore(ops);
+    else if (serial) result = await serialSwitchCore(ops, ctl);
     else if (mode === 'commit') result = await commitCore(ops);
     else result = await rollbackCore(ops);
     process.stdout.write(JSON.stringify(result) + '\n');
-    const expectedResult = { preflight: 'PREFLIGHT_OK', switch: 'SWITCHED', commit: 'COMMITTED', rollback: 'ROLLED_BACK' }[mode];
+    const expectedResult = { preflight: 'PREFLIGHT_OK', switch: 'SWITCHED', 'switch-serial': 'SWITCHED', commit: 'COMMITTED', rollback: 'ROLLED_BACK' }[mode];
     if (result.result !== expectedResult) process.exitCode = 2;
   } finally { clearTimeout(timer); pm2.disconnect(); fs.rmdirSync(lock); }
+  // A restore cut off by its bound must not keep acting after the result line.
+  if (serial) process.exit(process.exitCode || 0);
 }
-module.exports = { apiOf, checkNew, checkDump, fingerprint, switchCore, commitCore, rollbackCore, API, API_BASE, RELEASE_BASE, SAFE, OLD_FP };
+module.exports = { apiOf, checkNew, checkDump, fingerprint, switchCore, serialSwitchCore, memAvailableKiB, checkCapacity, releaseStateOk, retry, MEM_FLOOR_KIB, commitCore, rollbackCore, API, API_BASE, RELEASE_BASE, SAFE, OLD_FP };
 if (require.main === module) run().catch(error => {
   const known = new Set(['usage', 'user', 'daemon', 'pm2_version', 'previous_state', 'previous_files', 'previous_env',
-    'backup_exists', 'disk_capacity', 'probe_capacity', 'probe_port', 'health_timeout', 'private_file', 'api_changed', 'actual_api_env', 'api_count']);
+    'backup_exists', 'disk_capacity', 'probe_capacity', 'release_state', 'probe_port', 'health_timeout', 'private_file', 'api_changed', 'actual_api_env', 'api_count']);
   process.stdout.write(JSON.stringify({ result: 'HOLD', reason: known.has(error.message) ? error.message : 'release_unconfirmed', phase,
     code: ['ENOENT','EACCES','EPERM','EIO','ETIMEDOUT'].includes(error.code) ? error.code : 'other' }) + '\n'); process.exitCode = 2;
 });

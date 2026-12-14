@@ -5,7 +5,7 @@ on:
       operation:
         type: choice
         required: true
-        options: [build, upload, switch, commit, rollback]
+        options: [build, upload, switch, switch-serial, commit, rollback]
       commit:
         description: Reviewed full frontend commit
         required: true
@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          case "$OP" in build|upload|switch|commit|rollback) ;; *) exit 2 ;; esac
+          case "$OP" in build|upload|switch|switch-serial|commit|rollback) ;; *) exit 2 ;; esac
           if [ "$OP" = upload ]; then [[ "$BUILD_RUN_ID" =~ ^[0-9]+$ ]]; fi
           echo "SHORT=${COMMIT:0:7}" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
@@ -132,7 +132,7 @@ jobs:
           script: |
             set -euo pipefail
             umask 077
-            case "$OP" in upload) MODE=preflight ;; switch|commit|rollback) MODE="$OP" ;; *) exit 2 ;; esac
+            case "$OP" in upload) MODE=preflight ;; switch|switch-serial|commit|rollback) MODE="$OP" ;; *) exit 2 ;; esac
             D="$(mktemp -d /tmp/lw-front-release.XXXXXX)"
             trap 'rm -f -- "$D/manifest.cjs" "$D/switch.cjs"; rmdir "$D" 2>/dev/null || true' EXIT
             printf '%s' "$CHECK_B64" | base64 -d > "$D/manifest.cjs"

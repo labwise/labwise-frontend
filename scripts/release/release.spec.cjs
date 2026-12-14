@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { create, verify, routeCacheData } = require('./manifest.cjs');
 const { makeInfo, checkInfo } = require('./artifact.cjs');
-const { apiOf, checkNew, checkDump, fingerprint, switchCore, commitCore, rollbackCore, API, API_BASE, RELEASE_BASE, SAFE, OLD_FP } = require('./switch.cjs');
+const { apiOf, checkNew, checkDump, fingerprint, switchCore, serialSwitchCore, checkCapacity, memAvailableKiB, releaseStateOk, retry, MEM_FLOOR_KIB, commitCore, rollbackCore, API, API_BASE, RELEASE_BASE, SAFE, OLD_FP } = require('./switch.cjs');
 const SHA = '1234567' + 'a'.repeat(33);
 test('artifact source commit, build run, manifest and archive bytes must all match', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lw-web-artifact-'));
@@ -121,7 +121,7 @@ test('existing frontend dump fingerprint is accepted and unexpected path refused
 });
 function ops(failing) {
   const calls = [], proxy = {};
-  for (const method of ['preflight','probe','backup','stopOld','startNew','checkNew','restoreOld','checkOld','dumpUnchanged','stage','backupValid','deleteOld','saveAndVerify']) {
+  for (const method of ['preflight','probe','capacity','backup','stopOld','startNew','checkNew','restoreOld','checkOld','dumpUnchanged','stage','backupValid','deleteOld','saveAndVerify']) {
     proxy[method] = async (...args) => { calls.push([method, ...args]); if (failing.includes(method)) throw new Error('PRIVATE_ERROR_SENTINEL'); };
   }
   return { calls, proxy };
@@ -337,3 +337,155 @@ for (const [label, damage] of [['tampered server code', root => fs.writeFileSync
       }
     } finally { fs.rmSync(root, { recursive: true }); }
   });
+
+// LW-20261214-004: explicit serial switch mode
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+function ctlOf(over = {}) {
+  let fire; const ctl = { gate: { aborted: false }, reason: null, stopStarted: false, settleMs: 40, restoreMs: 300, wait: pause,
+    interrupt: new Promise(resolve => { fire = resolve; }), onStop() { ctl.stopStarted = true; }, ...over };
+  ctl.fire = why => { if (ctl.reason) return; ctl.reason = why; ctl.gate.aborted = true; fire(why); };
+  return ctl;
+}
+const names = calls => calls.map(x => x[0] + (x[0] === 'stage' ? ':' + x[1] : ''));
+const RESTORE = ['restoreOld', 'checkOld', 'dumpUnchanged', 'stage:rolledback'];
+test('serial: backup before stop, 320MiB check after stop and before start, never saves', async () => {
+  const { calls, proxy } = ops([]); const ctl = ctlOf();
+  assert.deepEqual(await serialSwitchCore(proxy, ctl), { result: 'SWITCHED', changed: true, saved: false, mode: 'serial' });
+  assert.deepEqual(names(calls), ['preflight', 'backup', 'stopOld', 'capacity', 'startNew', 'checkNew', 'stage:switched']);
+  assert(ctl.stopStarted);
+});
+for (const point of ['preflight', 'backup']) test('serial: no stop and no restore on ' + point + ' failure', async () => {
+  const { calls, proxy } = ops([point]); const ctl = ctlOf();
+  await assert.rejects(serialSwitchCore(proxy, ctl));
+  assert(!calls.some(x => ['stopOld', 'restoreOld', 'startNew'].includes(x[0]))); assert.equal(ctl.stopStarted, false);
+});
+for (const [point, cause] of [['stopOld', 'stop'], ['capacity', 'capacity'], ['startNew', 'start'], ['checkNew', 'check']])
+  test('serial: ' + point + ' failure restores the previous frontend and checks real health', async () => {
+    const { calls, proxy } = ops([point]);
+    assert.deepEqual(await serialSwitchCore(proxy, ctlOf()), { result: 'ROLLED_BACK', previousHealthy: true, saved: false, mode: 'serial', cause });
+    const n = names(calls); assert.deepEqual(n.slice(n.indexOf(point) + 1), RESTORE);
+    if (point === 'capacity') assert(!n.includes('startNew'));
+    assert(!n.includes('saveAndVerify') && !n.includes('stage:switched'));
+  });
+test('serial: unreadable memory is reported apart from low memory and still restores', async () => {
+  const { calls, proxy } = ops([]); proxy.capacity = async () => { calls.push(['capacity']); throw new Error('capacity_unreadable'); };
+  const r = await serialSwitchCore(proxy, ctlOf()); assert.equal(r.result, 'ROLLED_BACK'); assert.equal(r.cause, 'capacity_unreadable');
+  assert(!names(calls).includes('startNew'));
+});
+for (const point of ['restoreOld', 'checkOld', 'dumpUnchanged', 'stage'])
+  test('serial: restore failure at ' + point + ' is ROLLBACK_FAILED, never recovered', async () => {
+    const { proxy } = ops(['checkNew']); if (point === 'stage') { const f = proxy.stage; proxy.stage = async v => { if (v === 'rolledback') throw new Error('x'); return f(v); }; }
+    else { const f = proxy[point]; proxy[point] = async (...a) => { await f(...a); throw new Error('PRIVATE_ERROR_SENTINEL'); }; }
+    const r = await serialSwitchCore(proxy, ctlOf());
+    assert.equal(r.result, 'ROLLBACK_FAILED'); assert.equal(r.previousHealthy, false); assert.equal(r.restore, 'failed');
+    assert(!JSON.stringify(r).includes('PRIVATE_ERROR_SENTINEL'));
+  });
+test('serial: a restore that does not finish within its bound is ROLLBACK_FAILED (timeout)', async () => {
+  const { proxy } = ops(['startNew']); proxy.checkOld = () => new Promise(() => {});
+  const r = await serialSwitchCore(proxy, ctlOf({ restoreMs: 60 }));
+  assert.deepEqual([r.result, r.restore, r.cause], ['ROLLBACK_FAILED', 'timeout', 'start']);
+});
+test('serial: deadline while health check hangs aborts forward and restores; switched stage never written', async () => {
+  const { calls, proxy } = ops([]); const ctl = ctlOf();
+  proxy.checkNew = () => { calls.push(['checkNew']); setTimeout(() => ctl.fire('deadline'), 10); return new Promise(() => {}); };
+  const r = await serialSwitchCore(proxy, ctl);
+  assert.equal(r.result, 'ROLLBACK_FAILED'); assert.equal(r.restore, 'forward_unsettled');
+  assert(!names(calls).includes('stage:switched'));
+});
+test('serial: deadline with a forward step that ends after abort restores and reports the deadline', async () => {
+  const { calls, proxy } = ops([]); const ctl = ctlOf();
+  proxy.checkNew = async () => { calls.push(['checkNew']); ctl.fire('deadline'); await pause(5); throw new Error('aborted'); };
+  const r = await serialSwitchCore(proxy, ctl);
+  assert.deepEqual([r.result, r.cause], ['ROLLED_BACK', 'deadline']);
+  assert.deepEqual(names(calls).slice(-4), RESTORE); assert(!names(calls).includes('stage:switched'));
+});
+test('serial: signal while start is in flight; the late start cannot continue to health or stage', async () => {
+  const { calls, proxy } = ops([]); const ctl = ctlOf();
+  proxy.startNew = async () => { calls.push(['startNew']); ctl.fire('signal'); await pause(15); calls.push(['startLanded']); };
+  const r = await serialSwitchCore(proxy, ctl);
+  assert.deepEqual([r.result, r.cause], ['ROLLED_BACK', 'signal']);
+  const n = names(calls); assert(n.indexOf('startLanded') < n.indexOf('restoreOld')); assert(!n.includes('checkNew') && !n.includes('stage:switched'));
+});
+test('serial: a start landing after the settle wait forces a second health check; a candidate then seen is ROLLBACK_FAILED', async () => {
+  const { calls, proxy } = ops([]); const ctl = ctlOf({ settleMs: 20 }); let started = false;
+  proxy.startNew = async () => { calls.push(['startNew']); ctl.fire('deadline'); await pause(35); started = true; };
+  proxy.checkOld = async () => { calls.push(['checkOld']); if (started) throw new Error('old_unhealthy'); };
+  const r = await serialSwitchCore(proxy, ctl);
+  assert.deepEqual([r.result, r.restore], ['ROLLBACK_FAILED', 'failed']);
+  assert.equal(names(calls).filter(x => x === 'checkOld').length, 2); assert(!names(calls).includes('stage:rolledback'));
+});
+test('serial: late landing removed by the second check passes only after both checks', async () => {
+  const { calls, proxy } = ops([]); const ctl = ctlOf({ settleMs: 20 });
+  proxy.startNew = async () => { calls.push(['startNew']); ctl.fire('deadline'); await pause(35); };
+  const r = await serialSwitchCore(proxy, ctl);
+  assert.equal(r.result, 'ROLLED_BACK');
+  const n = names(calls); assert.deepEqual(n.slice(n.indexOf('restoreOld')), ['restoreOld', 'checkOld', 'dumpUnchanged', 'checkOld', 'stage:rolledback']);
+});
+test('serial: an interrupt racing a finished switch still restores rather than claiming success', async () => {
+  const { calls, proxy } = ops([]); const ctl = ctlOf();
+  proxy.stage = async v => { calls.push(['stage', v]); if (v === 'switched') ctl.fire('signal'); };
+  const r = await serialSwitchCore(proxy, ctl);
+  assert.deepEqual([r.result, r.cause], ['ROLLED_BACK', 'signal']); assert.deepEqual(names(calls).slice(-4), RESTORE);
+});
+test('serial: retry stops at the next turn once the forward path is aborted', async () => {
+  let n = 0; const gate = { aborted: false };
+  await assert.rejects(retry(async () => { n++; if (n === 2) gate.aborted = true; throw new Error('busy'); }, 30, () => gate.aborted), /aborted/);
+  assert.equal(n, 2);
+  await assert.rejects(retry(async () => { n++; }, 30, () => true), /aborted/);
+});
+test('serial: MemAvailable floor stays 320MiB and unreadable values are null, not low', () => {
+  assert.equal(MEM_FLOOR_KIB, 320 * 1024);
+  const info = v => 'MemTotal:  936000 kB\n' + v + '\nSwapTotal: 0 kB\n';
+  assert.equal(memAvailableKiB(info('MemAvailable:   327680 kB')), 327680);
+  for (const bad of ['', 'MemAvailable:   12x kB', 'MemAvailable:   300 MB', 'MemAvailable:   -5 kB', 'MemAvailable:   1.5 kB', 'MemAvailable: 1 kB\nMemAvailable: 2 kB'])
+    assert.equal(memAvailableKiB(info(bad)), null, bad);
+  const src = fs.readFileSync(path.join(__dirname, 'switch.cjs'), 'utf8');
+  const cap = src.slice(src.indexOf('async capacity()'), src.indexOf('async startNew()'));
+  assert(cap.includes('await checkedApi(await call(\'list\'))') && cap.includes("checkCapacity(fs.readFileSync('/proc/meminfo', 'utf8'))") && cap.includes("listeners(3001).length"));
+  assert.doesNotThrow(() => checkCapacity(info('MemAvailable:   327680 kB')));
+  assert.throws(() => checkCapacity(info('MemAvailable:   327679 kB')), /^Error: capacity$/);
+  for (const bad of ['', 'MemAvailable:   300 MB', 'MemAvailable: 1 kB\nMemAvailable: 999999 kB']) assert.throws(() => checkCapacity(info(bad)), /capacity_unreadable/);
+});
+test('serial: rollback alone accepts the interrupted serial state; commit does not', () => {
+  const stopped = () => { const r = { name: 'labwise-web-7377c5c', pid: 0, pm2_env: { status: 'stopped', pm_exec_path: RELEASE_BASE + '/7377c5c/dist/server.js', pm_cwd: RELEASE_BASE + '/7377c5c/dist' } }; return r; };
+  assert.equal(releaseStateOk([api(), stopped()], SHA, 'rollback'), true);
+  assert.equal(releaseStateOk([api(), stopped()], SHA, 'commit'), false);
+  const online = stopped(); online.pm2_env.status = 'online';
+  assert.equal(releaseStateOk([api(), online], SHA, 'rollback'), false);
+  const errored = front(); errored.pm2_env.status = 'errored'; errored.pid = 0;
+  assert.equal(releaseStateOk([api(), stopped(), errored], SHA, 'rollback'), true);
+  assert.throws(() => releaseStateOk([api(), stopped(), errored], SHA, 'commit'));
+  assert.equal(releaseStateOk([api(), stopped(), front()], SHA, 'commit'), true);
+});
+test('serial: only the exact mode word reaches the helper; near misses are usage errors', () => {
+  const file = path.join(__dirname, 'switch.cjs');
+  const runMode = m => JSON.parse(require('node:child_process').spawnSync(process.execPath, [file, m, SHA, 'a'.repeat(64)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).stdout.trim().split('\n').pop());
+  for (const m of ['serial', 'switch_serial', 'Switch-Serial', 'switch-serial ', 'switch-serial2', '']) assert.equal(runMode(m).reason, 'usage', JSON.stringify(m));
+  assert.notEqual(runMode('switch-serial').reason, 'usage');
+});
+test('serial: workflow offers switch-serial explicitly and maps it only to itself', () => {
+  const wf = fs.readFileSync(path.join(__dirname, '../../.github/workflows/deploy.yml'), 'utf8');
+  assert(wf.includes('options: [build, upload, switch, switch-serial, commit, rollback]'));
+  assert(wf.includes('case "$OP" in build|upload|switch|switch-serial|commit|rollback) ;; *) exit 2 ;; esac'));
+  assert(wf.includes('case "$OP" in upload) MODE=preflight ;; switch|switch-serial|commit|rollback) MODE="$OP" ;; *) exit 2 ;; esac'));
+  assert.equal((wf.match(/switch-serial/g) || []).length, 3);
+});
+test('serial: run wiring keeps backend checks, never saves, and bounds fit inside the ssh timeout', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'switch.cjs'), 'utf8');
+  const core = src.slice(src.indexOf('async function serialSwitchCore'), src.indexOf('const MEM_FLOOR_KIB'));
+  assert(!/save/i.test(core.replace(/saved/g, '')));
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) assert(src.includes("'" + sig + "'"));
+  assert(src.includes("settleMs: 15_000, restoreMs: 55_000") && src.includes('}, 150_000);') && src.includes('228_000'));
+  assert(150_000 + 15_000 + 55_000 < 228_000 && 228_000 < 240_000);
+  assert(src.includes("if (serial && ctl.stopStarted) { interrupt('deadline'); return; }"));
+  for (const op of ['stopOld', 'checkNew', 'restoreOld', 'checkOld']) {
+    const at = src.indexOf('    async ' + op + '()'); const body = src.slice(at, src.indexOf('\n    async ', at + 5));
+    assert(body.includes('checkedApi('), op);
+  }
+});
+test('serial: an interrupt recorded while the forward promise wins the race still restores', async () => {
+  const { calls, proxy } = ops([]); const ctl = ctlOf({ interrupt: new Promise(() => {}) });
+  proxy.stage = async v => { calls.push(['stage', v]); if (v === 'switched') { ctl.reason = 'signal'; ctl.gate.aborted = true; } };
+  const r = await serialSwitchCore(proxy, ctl);
+  assert.deepEqual([r.result, r.cause], ['ROLLED_BACK', 'signal']); assert.deepEqual(names(calls).slice(-4), RESTORE);
+});
