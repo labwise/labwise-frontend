@@ -9,7 +9,8 @@ const { verify, digest } = require('./manifest.cjs');
 const API = 'labwise-api-80e8a9b';
 const API_BASE = '/home/ec2-user/labwise-backend';
 const RELEASE_BASE = '/home/ec2-user/labwise-frontend-releases';
-const OLD_FP = '385f718688e8f7a0';
+// Previous frontend labwise-web-7377c5c, observed by the user-run LW-20261213-005 read (2026-12-14 14:06:31 KST, MATCH).
+const OLD_FP = 'df17a5383b14655a';
 const SAFE = { NODE_ENV: 'production', DB_SYNCHRONIZE: 'false', AUTO_CANCEL_CRON_ENABLED: 'false', DORMANT_CRON_ENABLED: 'false', PORT: '3000' };
 let phase = 'setup';
 const pe = row => row.pm2_env || row;
@@ -317,7 +318,7 @@ async function run() {
     if (result.result !== expectedResult) process.exitCode = 2;
   } finally { clearTimeout(timer); pm2.disconnect(); fs.rmdirSync(lock); }
 }
-module.exports = { apiOf, checkNew, checkDump, fingerprint, switchCore, commitCore, rollbackCore, API, API_BASE, RELEASE_BASE, SAFE };
+module.exports = { apiOf, checkNew, checkDump, fingerprint, switchCore, commitCore, rollbackCore, API, API_BASE, RELEASE_BASE, SAFE, OLD_FP };
 if (require.main === module) run().catch(error => {
   const known = new Set(['usage', 'user', 'daemon', 'pm2_version', 'previous_state', 'previous_files', 'previous_env',
     'backup_exists', 'disk_capacity', 'probe_capacity', 'probe_port', 'health_timeout', 'private_file', 'api_changed', 'actual_api_env', 'api_count']);
