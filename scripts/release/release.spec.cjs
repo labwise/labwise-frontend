@@ -350,7 +350,7 @@ const names = calls => calls.map(x => x[0] + (x[0] === 'stage' ? ':' + x[1] : ''
 const RESTORE = ['restoreOld', 'checkOld', 'dumpUnchanged', 'stage:rolledback'];
 test('serial: backup before stop, 320MiB check after stop and before start, never saves', async () => {
   const { calls, proxy } = ops([]); const ctl = ctlOf();
-  assert.deepEqual(await serialSwitchCore(proxy, ctl), { result: 'SWITCHED', changed: true, saved: false, mode: 'serial' });
+  assert.deepEqual(await serialSwitchCore(proxy, ctl), { result: 'SWITCHED', changed: true, saved: false, mode: 'serial', recoveryRequired: false });
   assert.deepEqual(names(calls), ['preflight', 'backup', 'stopOld', 'capacity', 'startNew', 'checkNew', 'stage:switched']);
   assert(ctl.stopStarted);
 });
@@ -362,7 +362,7 @@ for (const point of ['preflight', 'backup']) test('serial: no stop and no restor
 for (const [point, cause] of [['stopOld', 'stop'], ['capacity', 'capacity'], ['startNew', 'start'], ['checkNew', 'check']])
   test('serial: ' + point + ' failure restores the previous frontend and checks real health', async () => {
     const { calls, proxy } = ops([point]);
-    assert.deepEqual(await serialSwitchCore(proxy, ctlOf()), { result: 'ROLLED_BACK', previousHealthy: true, saved: false, mode: 'serial', cause });
+    assert.deepEqual(await serialSwitchCore(proxy, ctlOf()), { result: 'ROLLED_BACK', previousHealthy: true, saved: false, mode: 'serial', cause, recoveryRequired: false });
     const n = names(calls); assert.deepEqual(n.slice(n.indexOf(point) + 1), RESTORE);
     if (point === 'capacity') assert(!n.includes('startNew'));
     assert(!n.includes('saveAndVerify') && !n.includes('stage:switched'));
@@ -377,19 +377,19 @@ for (const point of ['restoreOld', 'checkOld', 'dumpUnchanged', 'stage'])
     const { proxy } = ops(['checkNew']); if (point === 'stage') { const f = proxy.stage; proxy.stage = async v => { if (v === 'rolledback') throw new Error('x'); return f(v); }; }
     else { const f = proxy[point]; proxy[point] = async (...a) => { await f(...a); throw new Error('PRIVATE_ERROR_SENTINEL'); }; }
     const r = await serialSwitchCore(proxy, ctlOf());
-    assert.equal(r.result, 'ROLLBACK_FAILED'); assert.equal(r.previousHealthy, false); assert.equal(r.restore, 'failed');
+    assert.equal(r.result, 'ROLLBACK_FAILED'); assert.equal(r.previousHealthy, false); assert.equal(r.restore, 'failed'); assert.equal(r.recoveryRequired, true);
     assert(!JSON.stringify(r).includes('PRIVATE_ERROR_SENTINEL'));
   });
 test('serial: a restore that does not finish within its bound is ROLLBACK_FAILED (timeout)', async () => {
   const { proxy } = ops(['startNew']); proxy.checkOld = () => new Promise(() => {});
   const r = await serialSwitchCore(proxy, ctlOf({ restoreMs: 60 }));
-  assert.deepEqual([r.result, r.restore, r.cause], ['ROLLBACK_FAILED', 'timeout', 'start']);
+  assert.deepEqual([r.result, r.restore, r.cause, r.recoveryRequired], ['ROLLBACK_FAILED', 'timeout', 'start', true]);
 });
 test('serial: deadline while health check hangs aborts forward and restores; switched stage never written', async () => {
   const { calls, proxy } = ops([]); const ctl = ctlOf();
   proxy.checkNew = () => { calls.push(['checkNew']); setTimeout(() => ctl.fire('deadline'), 10); return new Promise(() => {}); };
   const r = await serialSwitchCore(proxy, ctl);
-  assert.equal(r.result, 'ROLLBACK_FAILED'); assert.equal(r.restore, 'forward_unsettled');
+  assert.equal(r.result, 'ROLLBACK_FAILED'); assert.equal(r.restore, 'forward_unsettled'); assert.equal(r.recoveryRequired, true);
   assert(!names(calls).includes('stage:switched'));
 });
 test('serial: deadline with a forward step that ends after abort restores and reports the deadline', async () => {
@@ -488,4 +488,198 @@ test('serial: an interrupt recorded while the forward promise wins the race stil
   proxy.stage = async v => { calls.push(['stage', v]); if (v === 'switched') { ctl.reason = 'signal'; ctl.gate.aborted = true; } };
   const r = await serialSwitchCore(proxy, ctl);
   assert.deepEqual([r.result, r.cause], ['ROLLED_BACK', 'signal']); assert.deepEqual(names(calls).slice(-4), RESTORE);
+});
+
+// LW-20261214-004 corrective: run() entry simulation. Each case spawns `node -r <preload> switch.cjs <mode> ...`
+// in a sandbox. The preload maps /home/ec2-user, /tmp and /proc into the sandbox, fakes ss/http/uid, divides
+// every timer by 50 and serves a fake PM2 daemon whose state lives in a file, so a request the daemon
+// accepted can complete after the helper has exited. Signals: real SIGTERM to itself on Linux, emitted on Windows.
+const SIM_PRELOAD = String.raw`'use strict';
+const fs = require('fs'), path = require('path'), os = require('os'), cp = require('child_process'), http = require('http'), Module = require('module');
+const R = process.env.LW_SIM_DIR, S = JSON.parse(process.env.LW_SIM || '{}');
+const real = { setTimeout: global.setTimeout };
+global.setTimeout = (fn, ms, ...a) => {
+  if ((S.stuck || []).includes(ms)) return { unref() { return this; }, ref() { return this; }, hasRef() { return false; } };
+  return real.setTimeout(fn, Math.ceil((ms || 0) / 50), ...a);
+};
+process.getuid = () => 1000;
+const ui = os.userInfo; os.userInfo = () => ({ ...ui(), username: 'ec2-user' });
+const daemonFile = path.join(R, 'daemon.json');
+const daemon = () => JSON.parse(fs.readFileSync(daemonFile, 'utf8'));
+const map = p => {
+  // only the helper's virtual paths; the sandbox itself may live under /tmp (Linux CI) and is never remapped
+  if (typeof p !== 'string' || p.startsWith(R)) return null;
+  if (p === '/home/ec2-user' || p.startsWith('/home/ec2-user/')) return path.join(R, 'vhome', p.slice('/home/ec2-user'.length));
+  const LOCK = '/tmp/labwise-frontend-release.lock';
+  if (p === LOCK || p.startsWith(LOCK + '/')) return path.join(R, 'vtmp', p.slice(5));
+  if (p === '/proc/meminfo') return path.join(R, 'meminfo');
+  return null;
+};
+const procPid = p => { const m = typeof p === 'string' && /^\/proc\/(\d+)(\/environ)?$/.exec(p); return m && { pid: Number(m[1]), environ: !!m[2] }; };
+const fixStat = st => { st.uid = 1000; st.mode = st.isDirectory() ? 0o40700 : 0o100600; return st; };
+const wrap = (name, fix) => { const orig = fs[name]; fs[name] = (p, ...a) => { const m = map(p); const r = orig(m || p, ...a); return fix ? fix(r, p, m) : r; }; };
+const origRead = fs.readFileSync;
+fs.readFileSync = (p, ...a) => {
+  const q = procPid(p);
+  if (q && q.environ) { const row = daemon().procs.find(x => x.pid === q.pid && x.status === 'online'); if (!row) throw Object.assign(new Error('gone'), { code: 'ENOENT' }); return Buffer.from(Object.entries(row.env).map(([k, v]) => k + '=' + v + '\0').join('')).toString(...(a[0] ? [typeof a[0] === 'string' ? a[0] : a[0].encoding] : [])); }
+  const m = map(p); return origRead(m || p, ...a);
+};
+const origStat = fs.statSync;
+fs.statSync = (p, ...a) => { const q = procPid(p); if (q) { if (!daemon().procs.some(x => x.pid === q.pid && x.status === 'online')) throw Object.assign(new Error('gone'), { code: 'ENOENT' }); return { uid: 1000, isDirectory: () => true }; } return fixStat(origStat(map(p) || p, ...a)); };
+const origLstat = fs.lstatSync;
+fs.lstatSync = (p, ...a) => { if (typeof p === 'string' && /\/(rpc|pub)\.sock$/.test(p)) return { isSocket: () => true, isFile: () => false, isDirectory: () => false, isSymbolicLink: () => false, uid: 1000, mode: 0o140600 }; return fixStat(origLstat(map(p) || p, ...a)); };
+const origFstat = fs.fstatSync; fs.fstatSync = (...a) => fixStat(origFstat(...a));
+const origReal = fs.realpathSync; fs.realpathSync = (p, ...a) => { const m = map(p); if (m) { origReal(m); return p; } return origReal(p, ...a); };
+for (const n of ['openSync', 'mkdirSync', 'rmdirSync', 'existsSync', 'statfsSync', 'writeFileSync', 'readdirSync']) wrap(n);
+const origExec = cp.execFileSync;
+cp.execFileSync = (cmd, args, opts) => {
+  if (cmd === 'ss') {
+    const port = Number(/:(\d+)$/.exec(args[1])[1]);
+    return Buffer.from(daemon().procs.filter(x => x.status === 'online' && x.port === port).map(x => 'LISTEN 0 511 127.0.0.1:' + port + ' 0.0.0.0:* users:(("node",pid=' + x.pid + ',fd=20))\n').join(''));
+  }
+  fs.appendFileSync(path.join(R, 'exec.log'), JSON.stringify([cmd, args]) + '\n');
+  throw new Error('exec_refused_in_simulation');
+};
+http.get = (url, cb) => {
+  const { EventEmitter } = require('events'); const req = new EventEmitter(); req.setTimeout = () => req; req.destroy = e => req.emit('error', e || new Error('destroyed'));
+  const u = new URL(url); const row = daemon().procs.find(x => x.status === 'online' && x.port === Number(u.port));
+  setImmediate(() => {
+    if (!row || row.health === 'unhealthy') return req.emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+    const res = new EventEmitter(); res.statusCode = 200; cb(res);
+    res.emit('data', row.kind === 'new' ? '상품 찾기 <div class="min-w-0">' : 'previous page'); res.emit('end');
+  });
+  return req;
+};
+// manifest verification itself is covered by the manifest tests; here it only records the call
+const manifestPath = require.resolve(path.join(process.env.LW_SIM_RELEASE, 'manifest.cjs'));
+const realManifest = require(manifestPath);
+require.cache[manifestPath].exports = { ...realManifest, verify: (root, expected, runtime) => { fs.appendFileSync(path.join(R, 'verify.log'), JSON.stringify([root, expected, runtime]) + '\n'); } };
+`;
+const SIM_PM2 = String.raw`'use strict';
+const fs = require('fs'), path = require('path');
+const R = process.env.LW_SIM_DIR, S = JSON.parse(process.env.LW_SIM || '{}'), F = path.join(R, 'daemon.json');
+const load = () => JSON.parse(fs.readFileSync(F, 'utf8')), save = d => fs.writeFileSync(F, JSON.stringify(d));
+const rowOf = x => ({ name: x.name, pid: x.status === 'online' ? x.pid : 0, pm2_env: { name: x.name, status: x.status, autorestart: x.autorestart, pm_exec_path: x.script, pm_cwd: x.cwd, env: x.env } });
+const later = (fn, ms) => setTimeout(fn, ms || 0);
+const signal = () => setImmediate(() => (process.platform === 'win32' ? process.emit('SIGTERM') : process.kill(process.pid, 'SIGTERM')));
+let lists = 0;
+module.exports = {
+  connect: cb => later(() => cb(null)),
+  disconnect: () => {},
+  list: cb => { lists++; if (S.signal === 'beforeStop' && lists === 1) signal(); later(() => cb(null, load().procs.map(rowOf)), S.listMs); },
+  stop: (name, cb) => { const d = load(); const x = d.procs.find(p => p.name === name); x.status = 'stopped'; save(d); if (S.signal === 'afterStop') signal(); later(() => cb(null)); },
+  start: (opts, cb) => {
+    if (opts.name && opts.name.startsWith('labwise-web-') && S.start === 'never') { fs.writeFileSync(path.join(R, 'pending.json'), JSON.stringify({ op: 'start', opts })); return; }
+    const d = load(); d.next = (d.next || 5000) + 1;
+    const isNew = opts.name !== 'labwise-web-7377c5c';
+    d.procs.push({ name: opts.name, pid: d.next, status: 'online', autorestart: opts.autorestart !== false, script: opts.script, cwd: opts.cwd, env: opts.env, port: Number(opts.env.PORT), kind: isNew ? 'new' : 'old', health: isNew ? (S.newHealth || 'healthy') : 'healthy' });
+    save(d); later(() => cb(null), S.startMs);
+  },
+  restart: (name, cb) => { if (S.restart === 'never') return; const d = load(); const x = d.procs.find(p => p.name === name); d.next = (d.next || 5000) + 1; x.status = 'online'; x.pid = d.next; save(d); later(() => cb(null)); },
+  delete: (name, cb) => { const d = load(); d.procs = d.procs.filter(p => p.name !== name); save(d); later(() => cb(null)); },
+};
+`;
+const SIM_SHA = 'cc366343e4d729a7ed57904635730f612a2c4cd6', SIM_MANIFEST = 'b'.repeat(64);
+function simBox() {
+  const R = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'lw-serial-sim-')));
+  const vhome = path.join(R, 'vhome'), pm2home = path.join(vhome, '.pm2');
+  for (const d of [pm2home, path.join(R, 'vtmp'), path.join(R, 'pm2'), path.join(vhome, 'labwise-frontend-releases/7377c5c/dist'), path.join(vhome, 'labwise-frontend-releases/cc36634/dist')]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(vhome, 'labwise-frontend-releases/7377c5c/dist/server.js'), '');
+  fs.writeFileSync(path.join(vhome, 'labwise-frontend-releases/cc36634/dist/server.js'), '');
+  fs.writeFileSync(path.join(pm2home, 'pm2.pid'), String(process.pid));
+  fs.writeFileSync(path.join(R, 'pm2/package.json'), JSON.stringify({ version: '7.0.1' }));
+  fs.writeFileSync(path.join(R, 'pm2/index.js'), SIM_PM2);
+  fs.writeFileSync(path.join(R, 'preload.cjs'), SIM_PRELOAD);
+  const apiRow = { name: API, pid: 4000, status: 'online', autorestart: true, script: API_BASE + '/releases/80e8a9b/dist/main.js', cwd: API_BASE, env: { ...SAFE }, port: 3000, kind: 'api', health: 'healthy' };
+  const oldRow = { name: 'labwise-web-7377c5c', pid: 4001, status: 'online', autorestart: true, script: RELEASE_BASE + '/7377c5c/dist/server.js', cwd: RELEASE_BASE + '/7377c5c/dist', env: { NODE_ENV: 'production', HOSTNAME: '127.0.0.1', PORT: '3001' }, port: 3001, kind: 'old', health: 'healthy' };
+  fs.writeFileSync(path.join(R, 'daemon.json'), JSON.stringify({ next: 5000, procs: [apiRow, oldRow] }));
+  const dump = JSON.stringify([apiRow, oldRow].map(x => ({ name: x.name, pm2_env: { name: x.name, status: 'online', autorestart: true, pm_exec_path: x.script, pm_cwd: x.cwd, env: x.env } })));
+  fs.writeFileSync(path.join(pm2home, 'dump.pm2'), dump); fs.writeFileSync(path.join(pm2home, 'dump.pm2.bak'), dump);
+  return { R, setMem: kib => fs.writeFileSync(path.join(R, 'meminfo'), 'MemTotal: 936000 kB\nMemAvailable:   ' + kib + ' kB\n') };
+}
+function simRun(box, mode, scenario = {}) {
+  const t0 = Date.now();
+  const r = require('node:child_process').spawnSync(process.execPath, ['-r', path.join(box.R, 'preload.cjs'), path.join(__dirname, 'switch.cjs'), mode, SIM_SHA, SIM_MANIFEST], {
+    encoding: 'utf8', timeout: 30_000,
+    env: { ...process.env, LW_SIM_DIR: box.R, LW_SIM: JSON.stringify(scenario), LW_SIM_RELEASE: __dirname, LW_PM2_ROOT: path.join(box.R, 'pm2'), PM2_HOME: '/home/ec2-user/.pm2', NODE_OPTIONS: '' } });
+  const lines = (r.stdout || '').trim().split('\n').filter(Boolean);
+  const files = name => fs.existsSync(path.join(box.R, name));
+  return { status: r.status, signal: r.signal, lines, out: lines.length ? JSON.parse(lines[lines.length - 1]) : null, ms: Date.now() - t0,
+    lockKept: files('vtmp/labwise-frontend-release.lock'), marker: files('vhome/.pm2/lw-front-recovery-required.json'),
+    daemon: JSON.parse(fs.readFileSync(path.join(box.R, 'daemon.json'), 'utf8')), exec: files('exec.log') ? fs.readFileSync(path.join(box.R, 'exec.log'), 'utf8') : '' };
+}
+const procState = d => d.procs.map(x => x.name + ':' + x.status).sort().join(',');
+const simTest = (name, fn) => test('serial run(): ' + name, async () => { const box = simBox(); try { await fn(box); } finally { fs.rmSync(box.R, { recursive: true, force: true }); } });
+
+simTest('normal switch prints SWITCHED, exits 0, releases the lock and never saves', box => {
+  box.setMem(400 * 1024); const r = simRun(box, 'switch-serial');
+  assert.equal(r.lines.length, 1); assert.deepEqual(r.out, { result: 'SWITCHED', changed: true, saved: false, mode: 'serial', recoveryRequired: false });
+  assert.equal(r.status, 0); assert.equal(r.lockKept, false); assert.equal(r.marker, false); assert.equal(r.exec, '');
+  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-7377c5c:stopped,labwise-web-cc36634:online');
+});
+simTest('memory below 320MiB after stop restores the previous frontend and releases the lock', box => {
+  box.setMem(320 * 1024 - 1); const r = simRun(box, 'switch-serial');
+  assert.deepEqual([r.out.result, r.out.cause, r.out.recoveryRequired, r.status, r.lockKept, r.marker], ['ROLLED_BACK', 'capacity', false, 2, false, false]);
+  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-7377c5c:online');
+});
+simTest('unhealthy candidate is deleted and the previous frontend restored', box => {
+  box.setMem(400 * 1024); const r = simRun(box, 'switch-serial', { newHealth: 'unhealthy' });
+  assert.deepEqual([r.out.result, r.out.cause, r.status, r.lockKept], ['ROLLED_BACK', 'check', 2, false]);
+  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-7377c5c:online');
+});
+simTest('termination signal after stop restores, reports the signal, exits 2', box => {
+  box.setMem(400 * 1024); const r = simRun(box, 'switch-serial', { signal: 'afterStop', startMs: 2000 });
+  assert.deepEqual([r.out.result, r.out.cause, r.status, r.lockKept, r.marker], ['ROLLED_BACK', 'signal', 2, false, false]);
+  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-7377c5c:online');
+});
+simTest('termination signal before stop changes nothing and releases the lock', box => {
+  box.setMem(400 * 1024); const before = fs.readFileSync(path.join(box.R, 'daemon.json'), 'utf8');
+  const r = simRun(box, 'switch-serial', { signal: 'beforeStop', listMs: 500 });
+  assert.deepEqual(r.out, { result: 'HOLD', reason: 'signal', mode: 'serial', recoveryRequired: false });
+  assert.deepEqual([r.status, r.lockKept, r.marker], [2, false, false]);
+  assert.equal(JSON.stringify(r.daemon), before);
+});
+simTest('start request still pending at the deadline: ROLLBACK_FAILED, lock and marker kept; after the late start completes every mode is refused', box => {
+  box.setMem(400 * 1024); const r = simRun(box, 'switch-serial', { start: 'never' });
+  assert.deepEqual([r.out.result, r.out.restore, r.out.recoveryRequired, r.out.lockKept, r.out.markerWritten], ['ROLLBACK_FAILED', 'forward_unsettled', true, true, true]);
+  assert.deepEqual([r.status, r.lockKept, r.marker], [2, true, true]);
+  // the PM2 daemon completes the start it had accepted, after the helper is gone
+  const pending = JSON.parse(fs.readFileSync(path.join(box.R, 'pending.json'), 'utf8'));
+  const d = r.daemon; d.procs.push({ name: pending.opts.name, pid: 6001, status: 'online', autorestart: true, script: pending.opts.script, cwd: pending.opts.cwd, env: pending.opts.env, port: 3001, kind: 'new', health: 'healthy' });
+  fs.writeFileSync(path.join(box.R, 'daemon.json'), JSON.stringify(d)); const frozen = JSON.stringify(d);
+  for (const mode of ['switch-serial', 'switch', 'commit', 'rollback', 'preflight']) {
+    const again = simRun(box, mode);
+    assert.deepEqual([again.out.result, again.out.reason, again.out.recoveryRequired, again.status], ['HOLD', 'recovery_required', true, 2], mode);
+    assert.equal(JSON.stringify(again.daemon), frozen, mode); assert(again.lockKept && again.marker, mode);
+  }
+});
+simTest('restore that never finishes: ROLLBACK_FAILED timeout keeps lock and marker; re-entry refused', box => {
+  box.setMem(100 * 1024); const r = simRun(box, 'switch-serial', { restart: 'never' });
+  assert.deepEqual([r.out.result, r.out.restore, r.out.recoveryRequired, r.status, r.lockKept, r.marker], ['ROLLBACK_FAILED', 'timeout', true, 2, true, true]);
+  const again = simRun(box, 'rollback'); assert.deepEqual([again.out.reason, again.status], ['recovery_required', 2]);
+});
+simTest('hard deadline after stop prints ROLLBACK_FAILED with recoveryRequired and keeps lock and marker', box => {
+  box.setMem(400 * 1024); const r = simRun(box, 'switch-serial', { start: 'never', stuck: [15_000, 55_000] });
+  assert.deepEqual(r.out, { result: 'ROLLBACK_FAILED', previousHealthy: false, saved: 'unknown', mode: 'serial', restore: 'hard_deadline', recoveryRequired: true, lockKept: true, markerWritten: true });
+  assert.deepEqual([r.status, r.lockKept, r.marker], [2, true, true]);
+  assert(r.ms >= 4000, 'hard deadline (228s scaled) fired after the forward deadline');
+});
+simTest('a lock left without a marker refuses every run and stays', box => {
+  box.setMem(400 * 1024); fs.mkdirSync(path.join(box.R, 'vtmp/labwise-frontend-release.lock'));
+  const before = fs.readFileSync(path.join(box.R, 'daemon.json'), 'utf8');
+  const r = simRun(box, 'switch-serial');
+  assert.deepEqual([r.out.result, r.out.reason, r.out.recoveryRequired, r.status, r.lockKept], ['HOLD', 'locked', false, 2, true]);
+  assert.equal(JSON.stringify(r.daemon), before);
+});
+simTest('parallel switch is unchanged: low memory holds at the probe and releases the lock', box => {
+  box.setMem(100 * 1024); const r = simRun(box, 'switch');
+  assert.deepEqual([r.out.result, r.out.reason, r.out.phase, r.status, r.lockKept, r.marker], ['HOLD', 'probe_capacity', 'probe', 2, false, false]);
+  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-7377c5c:online');
+});
+simTest('if every timer stalls and the loop empties, exit is 2 with a no_result line, never a silent 0', box => {
+  box.setMem(400 * 1024); const r = simRun(box, 'switch-serial', { start: 'never', stuck: [15_000, 55_000, 228_000] });
+  assert.deepEqual(r.out, { result: 'ROLLBACK_FAILED', reason: 'no_result', mode: 'serial', recoveryRequired: true, lockKept: true, markerWritten: true });
+  assert.deepEqual([r.status, r.lockKept, r.marker], [2, true, true]);
+  const s2 = simBox(); try { s2.setMem(400 * 1024); const b = simRun(s2, 'switch-serial', { listMs: 999, stuck: [999, 150_000, 228_000] });
+    assert.deepEqual([b.out.result, b.out.reason, b.out.recoveryRequired, b.status], ['HOLD', 'no_result', false, 2]); } finally { fs.rmSync(s2.R, { recursive: true, force: true }); }
 });

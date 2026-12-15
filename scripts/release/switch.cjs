@@ -13,6 +13,8 @@ const RELEASE_BASE = '/home/ec2-user/labwise-frontend-releases';
 const OLD_FP = 'df17a5383b14655a';
 const SAFE = { NODE_ENV: 'production', DB_SYNCHRONIZE: 'false', AUTO_CANCEL_CRON_ENABLED: 'false', DORMANT_CRON_ENABLED: 'false', PORT: '3000' };
 let phase = 'setup';
+// Set when a serial run ends with its outcome unknown; printed as a fixed field on every HOLD line.
+let recoveryRequired = false;
 const pe = row => row.pm2_env || row;
 const name = row => row.name || pe(row).name;
 const envValue = (row, key) => Object.hasOwn(pe(row).env || {}, key) ? pe(row).env[key] : pe(row)[key];
@@ -92,7 +94,7 @@ async function serialSwitchCore(ops, ctl) {
   const tracked = forward.then(() => { settled = true; return { ok: true }; },
     error => { settled = true; return { ok: false, cause: error && error.message === 'capacity_unreadable' ? 'capacity_unreadable' : at }; });
   const first = await Promise.race([tracked, ctl.interrupt.then(why => ({ ok: false, cause: why === 'signal' ? 'signal' : 'deadline' }))]);
-  if (first.ok && !gate.aborted) return { result: 'SWITCHED', changed: true, saved: false, mode: 'serial' };
+  if (first.ok && !gate.aborted) return { result: 'SWITCHED', changed: true, saved: false, mode: 'serial', recoveryRequired: false };
   gate.aborted = true;
   const cause = first.ok ? (ctl.reason === 'signal' ? 'signal' : 'deadline') : first.cause;
   await Promise.race([tracked, ctl.wait(ctl.settleMs)]);
@@ -110,8 +112,9 @@ async function serialSwitchCore(ops, ctl) {
   })();
   const outcome = await Promise.race([restore.then(() => 'ok', error => (error && error.message === 'forward_unsettled' ? 'forward_unsettled' : 'failed')),
     ctl.wait(ctl.restoreMs).then(() => 'timeout')]);
-  if (outcome === 'ok') return { result: 'ROLLED_BACK', previousHealthy: true, saved: false, mode: 'serial', cause };
-  return { result: 'ROLLBACK_FAILED', previousHealthy: false, saved: 'unknown', mode: 'serial', cause, restore: outcome };
+  if (outcome === 'ok') return { result: 'ROLLED_BACK', previousHealthy: true, saved: false, mode: 'serial', cause, recoveryRequired: false };
+  // Not recovered, or a forward/restore request may still be running in the PM2 daemon: a person must check first.
+  return { result: 'ROLLBACK_FAILED', previousHealthy: false, saved: 'unknown', mode: 'serial', cause, restore: outcome, recoveryRequired: true };
 }
 const MEM_FLOOR_KIB = 320 * 1024;
 // Exactly one "MemAvailable: <digits> kB" line, otherwise null (unreadable is not the same as low).
@@ -228,7 +231,13 @@ async function run() {
   if (!root || fs.realpathSync(root) !== root || require(root + '/package.json').version !== '7.0.1') throw new Error('pm2_version');
   const rel = RELEASE_BASE + '/' + sha.slice(0, 7), backup = home + '/lw-front-backup-' + sha.slice(0, 7);
   const lock = '/tmp/labwise-frontend-release.lock';
-  fs.mkdirSync(lock);
+  // LW-20261214-004: an unknown serial outcome leaves this marker (it survives reboot, unlike /tmp) and the lock.
+  // Every mode refuses while either exists; only the documented manual check may remove them.
+  const marker = home + '/lw-front-recovery-required.json';
+  let markerPresent = true;
+  try { fs.lstatSync(marker); } catch (error) { if (error.code === 'ENOENT') markerPresent = false; }
+  if (markerPresent) { recoveryRequired = true; throw new Error('recovery_required'); }
+  try { fs.mkdirSync(lock); } catch (error) { throw new Error(error.code === 'EEXIST' ? 'locked' : 'lock'); }
   console.log = console.warn = console.error = () => {};
   const pm2 = require(root);
   const call = (method, ...args) => new Promise((resolve, reject) => pm2[method](...args, (e, value) => e ? reject(new Error('pm2_operation')) : resolve(value)));
@@ -242,19 +251,39 @@ async function run() {
     wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
     onStop() { ctl.stopStarted = true; } };
   const interrupt = why => { if (ctl.reason) return; ctl.reason = why; gate.aborted = true; fireInterrupt(why); };
-  const quit = text => {
+  // Exiting this process does not cancel a request already sent to the PM2 daemon. When the outcome is unknown
+  // the lock is kept and the marker written, so nothing runs again until a person has checked the state.
+  let keepLock = false;
+  const holdForRecovery = reason => {
+    keepLock = true; recoveryRequired = true;
+    try { privateWrite(marker, JSON.stringify({ version: 1, recoveryRequired: true, mode: 'serial', sha, reason: String(reason) }), true); return true; }
+    catch { return false; }
+  };
+  let printed = false, hardTimer;
+  const quit = (text, uncertain) => {
+    const markerWritten = uncertain ? holdForRecovery('hard_deadline') : null;
     try { pm2.disconnect(); } catch {}
-    try { fs.rmdirSync(lock); } catch {}
-    process.stdout.write(text + '\n'); process.exit(2);
+    if (!keepLock) { try { fs.rmdirSync(lock); } catch {} }
+    printed = true;
+    process.stdout.write(uncertain ? text.replace(/}$/, ',"recoveryRequired":true,"lockKept":true,"markerWritten":' + markerWritten + '}') + '\n' : text + '\n');
+    process.exit(2);
   };
   if (serial) {
     // Before stop nothing has changed: stop with HOLD. After stop: restore through serialSwitchCore.
     for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => {
-      if (ctl.stopStarted) interrupt('signal'); else quit('{"result":"HOLD","reason":"signal","mode":"serial"}');
+      if (ctl.stopStarted) interrupt('signal'); else quit('{"result":"HOLD","reason":"signal","mode":"serial","recoveryRequired":false}', false);
     });
     // Forward 150s + settle 15s + restore 55s stay below this, and this stays below the 4m ssh command timeout.
-    setTimeout(() => quit(ctl.stopStarted ? '{"result":"ROLLBACK_FAILED","previousHealthy":false,"saved":"unknown","mode":"serial","restore":"hard_deadline"}'
-      : '{"result":"HOLD","reason":"deadline","mode":"serial"}'), 228_000).unref();
+    hardTimer = setTimeout(() => (ctl.stopStarted ? quit('{"result":"ROLLBACK_FAILED","previousHealthy":false,"saved":"unknown","mode":"serial","restore":"hard_deadline"}', true)
+      : quit('{"result":"HOLD","reason":"deadline","mode":"serial","recoveryRequired":false}', false)), 228_000);
+    // If nothing is left to run and no result was printed, never end silently with exit code 0.
+    process.on('exit', () => {
+      if (printed) return;
+      const uncertain = ctl.stopStarted, markerWritten = uncertain ? holdForRecovery('no_result') : null;
+      process.stdout.write(JSON.stringify({ result: uncertain ? 'ROLLBACK_FAILED' : 'HOLD', reason: 'no_result', mode: 'serial', recoveryRequired: uncertain,
+        ...(uncertain ? { lockKept: true, markerWritten } : {}) }) + '\n');
+      process.exitCode = 2;
+    });
   }
   const timer = setTimeout(() => {
     if (serial && ctl.stopStarted) { interrupt('deadline'); return; }
@@ -415,20 +444,26 @@ async function run() {
     let result;
     if (mode === 'preflight') { await ops.preflight(); result = { result: 'PREFLIGHT_OK', backendUnchanged: true }; }
     else if (mode === 'switch') result = await switchCore(ops);
-    else if (serial) result = await serialSwitchCore(ops, ctl);
+    else if (serial) {
+      try { result = await serialSwitchCore(ops, ctl); }
+      catch (error) { if (ctl.stopStarted) holdForRecovery('error'); throw error; }
+      if (result.recoveryRequired) result = { ...result, lockKept: true, markerWritten: holdForRecovery(result.restore) };
+    }
     else if (mode === 'commit') result = await commitCore(ops);
     else result = await rollbackCore(ops);
+    printed = true;
     process.stdout.write(JSON.stringify(result) + '\n');
     const expectedResult = { preflight: 'PREFLIGHT_OK', switch: 'SWITCHED', 'switch-serial': 'SWITCHED', commit: 'COMMITTED', rollback: 'ROLLED_BACK' }[mode];
     if (result.result !== expectedResult) process.exitCode = 2;
-  } finally { clearTimeout(timer); pm2.disconnect(); fs.rmdirSync(lock); }
-  // A restore cut off by its bound must not keep acting after the result line.
+  } catch (error) { if (serial) printed = 'by_catch'; throw error; }
+  finally { clearTimeout(timer); clearTimeout(hardTimer); pm2.disconnect(); if (!keepLock) fs.rmdirSync(lock); }
+  // The result line is final. Exiting stops this client only; a kept lock and marker cover the daemon side.
   if (serial) process.exit(process.exitCode || 0);
 }
 module.exports = { apiOf, checkNew, checkDump, fingerprint, switchCore, serialSwitchCore, memAvailableKiB, checkCapacity, releaseStateOk, retry, MEM_FLOOR_KIB, commitCore, rollbackCore, API, API_BASE, RELEASE_BASE, SAFE, OLD_FP };
 if (require.main === module) run().catch(error => {
   const known = new Set(['usage', 'user', 'daemon', 'pm2_version', 'previous_state', 'previous_files', 'previous_env',
-    'backup_exists', 'disk_capacity', 'probe_capacity', 'release_state', 'probe_port', 'health_timeout', 'private_file', 'api_changed', 'actual_api_env', 'api_count']);
+    'backup_exists', 'disk_capacity', 'probe_capacity', 'release_state', 'recovery_required', 'locked', 'probe_port', 'health_timeout', 'private_file', 'api_changed', 'actual_api_env', 'api_count']);
   process.stdout.write(JSON.stringify({ result: 'HOLD', reason: known.has(error.message) ? error.message : 'release_unconfirmed', phase,
-    code: ['ENOENT','EACCES','EPERM','EIO','ETIMEDOUT'].includes(error.code) ? error.code : 'other' }) + '\n'); process.exitCode = 2;
+    code: ['ENOENT','EACCES','EPERM','EIO','ETIMEDOUT'].includes(error.code) ? error.code : 'other', recoveryRequired }) + '\n'); process.exitCode = 2;
 });
