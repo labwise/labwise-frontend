@@ -46,6 +46,7 @@ body {
 .ProseMirror a { color: #2c94d2; text-decoration: underline; }
 .ProseMirror hr { border: none; border-top: 1px solid #e5e7eb; margin: 1rem 0; }
 .ProseMirror img { max-width: 100%; border-radius: 0.5rem; margin: 0.75rem 0; }
+.ProseMirror img.ProseMirror-selectednode { outline: 2px solid #3b82f6; outline-offset: 2px; }
 .ProseMirror p.is-editor-empty:first-child::before {
   content: attr(data-placeholder);
   float: left;
@@ -68,6 +69,10 @@ body {
 .rich-content a { color: #2c94d2; text-decoration: underline; }
 .rich-content hr { border: none; border-top: 1px solid #e5e7eb; margin: 1rem 0; }
 .rich-content img { max-width: 100%; border-radius: 0.5rem; margin: 0.75rem 0; }
+
+/* Image alignment (data-align from the editor; no attribute keeps the default left placement) */
+.ProseMirror img[data-align="center"], .rich-content img[data-align="center"] { display: block; margin-left: auto; margin-right: auto; }
+.ProseMirror img[data-align="right"], .rich-content img[data-align="right"] { display: block; margin-left: auto; margin-right: 0; }
 
 /* Winner ticker scroll animation */
 @keyframes ticker {
