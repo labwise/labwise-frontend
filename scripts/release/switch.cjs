@@ -9,8 +9,10 @@ const { verify, digest } = require('./manifest.cjs');
 const API = 'labwise-api-80e8a9b';
 const API_BASE = '/home/ec2-user/labwise-backend';
 const RELEASE_BASE = '/home/ec2-user/labwise-frontend-releases';
-// Previous frontend labwise-web-7377c5c, observed by the user-run LW-20261213-005 read (2026-12-14 14:06:31 KST, MATCH).
-const OLD_FP = 'df17a5383b14655a';
+// Previous frontend labwise-web-c68c58b: started by LW-20261214-002 switch-serial run 49717761167 (checkNew: name,
+// releases/c68c58b/dist/server.js, cwd releases/c68c58b/dist) and saved by commit run 49719554620 (2026-12-16).
+// The former pin df17a5383b14655a (labwise-web-7377c5c) is no longer the running frontend. (LW-20261216-004)
+const OLD_FP = 'a709d25543a69429';
 const SAFE = { NODE_ENV: 'production', DB_SYNCHRONIZE: 'false', AUTO_CANCEL_CRON_ENABLED: 'false', DORMANT_CRON_ENABLED: 'false', PORT: '3000' };
 let phase = 'setup';
 // Set when a serial run ends with its outcome unknown; printed as a fixed field on every HOLD line.
