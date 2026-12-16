@@ -1,6 +1,6 @@
 'use client';
 
-import { useEditor, EditorContent } from '@tiptap/react';
+import { useEditor, useEditorState, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Image from '@tiptap/extension-image';
 import Link from '@tiptap/extension-link';
@@ -77,6 +77,24 @@ export default function RichTextEditor({ value, onChange, onImageUpload, placeho
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
 
+  // 정렬 버튼의 활성 표시. useEditor는 선택만 바뀐 transaction에는 다시 그리지 않으므로,
+  // 선택에 따라 달라지는 정렬 상태만 구독해 이미지·문단 선택이 바뀌는 즉시 표시가 바뀌게 한다.
+  const alignState = useEditorState({
+    editor,
+    selector: ({ editor: current }) => {
+      if (!current) return { left: false, center: false, right: false };
+      if (current.isActive('image')) {
+        const value = current.getAttributes('image').align;
+        return { left: !isImageAlign(value) || value === 'left', center: value === 'center', right: value === 'right' };
+      }
+      return {
+        left: current.isActive({ textAlign: 'left' }),
+        center: current.isActive({ textAlign: 'center' }),
+        right: current.isActive({ textAlign: 'right' }),
+      };
+    },
+  });
+
   // 고른 순서대로 한 장씩 올리고 넣는다. 한 장이 실패해도 나머지는 계속한다.
   async function handleImageFiles(files: File[]) {
     if (!editor) return;
@@ -111,18 +129,13 @@ export default function RichTextEditor({ value, onChange, onImageUpload, placeho
   if (!editor) return null;
 
   // 이미지가 선택돼 있으면 정렬 버튼은 그 이미지에, 아니면 지금처럼 문단·제목에 적용한다.
-  const imageSelected = editor.isActive('image');
+  // 대상은 클릭한 순간의 선택으로 정한다. 렌더 때 계산한 값은 선택 변경 뒤 낡을 수 있다.
   const align = (value: ImageAlign) => {
-    if (imageSelected) {
+    if (editor.isActive('image')) {
       editor.chain().focus().updateAttributes('image', { align: value === 'left' ? null : value }).run();
     } else {
       editor.chain().focus().setTextAlign(value).run();
     }
-  };
-  const alignActive = (value: ImageAlign) => {
-    if (!imageSelected) return editor.isActive({ textAlign: value });
-    const current = editor.getAttributes('image').align;
-    return value === 'left' ? !isImageAlign(current) || current === 'left' : current === value;
   };
 
   const btn = (active: boolean, onClick: () => void, children: React.ReactNode, title?: string) => (
@@ -152,9 +165,9 @@ export default function RichTextEditor({ value, onChange, onImageUpload, placeho
 
         <div className="mx-1 h-5 w-px bg-gray-300" />
 
-        {btn(alignActive('left'), () => align('left'), <AlignLeft size={15} />, '왼쪽 정렬')}
-        {btn(alignActive('center'), () => align('center'), <AlignCenter size={15} />, '가운데 정렬')}
-        {btn(alignActive('right'), () => align('right'), <AlignRight size={15} />, '오른쪽 정렬')}
+        {btn(alignState.left, () => align('left'), <AlignLeft size={15} />, '왼쪽 정렬')}
+        {btn(alignState.center, () => align('center'), <AlignCenter size={15} />, '가운데 정렬')}
+        {btn(alignState.right, () => align('right'), <AlignRight size={15} />, '오른쪽 정렬')}
 
         <div className="mx-1 h-5 w-px bg-gray-300" />
 
