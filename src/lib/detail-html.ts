@@ -4,11 +4,17 @@
 // 1. 관리자 편집기(Tiptap)가 만든 HTML: 문단·목록·이미지·링크뿐이다.
 // 2. 디자인 상세페이지 HTML: <article class="lw-detail"> 블록과 그 블록 전용 <style>을 가진다.
 //
-// 둘 다 화면에 넣기 전에 여기서 정리한다.
-// - DOMPurify로 스크립트, 이벤트 속성(on*), javascript: 주소, iframe·form 같은 위험 태그를 지운다.
-// - <style> 안에서는 선택자가 모두 .lw-detail 로 시작하는 규칙만 남기고, 외부 주소를 부르는 url()·@import·@font-face는 지운다.
-//   그래서 상세 HTML이 쇼핑몰의 다른 화면 모양을 바꾸거나 외부로 요청을 보낼 수 없다.
-// - 인라인 style 속성도 url()·expression()이 있으면 지운다.
+// 보장 범위(실제 동작과 같게 유지한다)
+// - 표시 영역: 두 종류 모두 IsolatedHtml(Shadow DOM) 안에 그린다. 설명의 CSS는 그림자 트리 밖 요소를
+//   고를 수 없고, 바깥 상자에 contain: layout paint 가 있어 position: fixed 도 상자 안에 머물고 잘린다.
+//   CSS 선택자 검사는 이 격리 위에 더하는 이중 방어일 뿐, 범위를 보장하는 수단이 아니다.
+// - 스크립트: DOMPurify가 script·이벤트 속성(on*)·javascript: 주소·iframe·form 등을 지운다.
+// - CSS의 외부 리소스: <style>과 style 속성 모두 url()·@import·image-set() 등을 허용하지 않는다.
+//   @font-face·@keyframes 등 그룹 규칙이 아닌 @규칙과 :host·중첩 규칙도 버린다. → CSS는 어떤 요청도 만들지 못한다.
+// - 허용 이미지 정책(CSS와 별개): 네트워크 요청을 만드는 것은 <img src> 하나뿐이다.
+//   주소는 http(s)·사이트 경로(/...)·상대 경로만 허용하고 data:·blob: 등은 지운다. srcset 은 지운다.
+//   video·audio·source·picture, SVG의 image·use·feImage 처럼 다른 리소스를 부르는 태그는 지운다.
+//   <a href>는 사용자가 눌러야 이동하므로 요청으로 치지 않는다(javascript: 는 지움).
 // 이 함수들은 브라우저에서만 동작한다(서버에서는 빈 문자열을 돌려준다).
 
 import DOMPurify from 'dompurify';
@@ -24,8 +30,22 @@ export function isDesignedDetailHtml(html: string | null | undefined): boolean {
 const FORBID_TAGS = [
   'script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet', 'form', 'input', 'button',
   'textarea', 'select', 'option', 'link', 'meta', 'base', 'noscript', 'template', 'portal', 'foreignObject',
+  // 이미지 외 리소스를 부르는 태그
+  'video', 'audio', 'source', 'track', 'picture', 'image', 'use', 'feImage', 'object', 'slot',
 ];
-const UNSAFE_CSS = /url\s*\(|expression\s*\(|@import|javascript:|behavior\s*:|-moz-binding/i;
+const FORBID_ATTR = ['srcset', 'poster', 'background', 'ping', 'formaction', 'xlink:href', 'href:xlink', 'lowsrc', 'dynsrc'];
+// CSS에서 요청을 만들거나 스크립트를 부를 수 있는 것
+const UNSAFE_CSS = /url\s*\(|image-set\s*\(|image\s*\(|src\s*\(|expression\s*\(|@import|javascript:|behavior\s*:|-moz-binding|\\/i;
+// 그림자 트리 경계를 넘는 선택자
+const SHADOW_ESCAPE = /:host|::slotted|::part/i;
+// 이미지 주소 허용 기준: http(s), 사이트 경로, 상대 경로. data:, blob:, 그 밖의 프로토콜은 불가.
+export function isAllowedImageSrc(src: string): boolean {
+  const v = src.trim();
+  if (!v) return false;
+  if (/^https?:\/\//i.test(v)) return true;
+  if (v.startsWith('//')) return false;
+  return !/^[a-z][a-z0-9+.-]*:/i.test(v);
+}
 
 // 선택자 하나가 .lw-detail 로 시작하는지. .lw-detail-x 같은 비슷한 이름은 통과시키지 않는다.
 const SCOPED_SELECTOR = /^\.lw-detail(?![\w-])/;
@@ -53,7 +73,15 @@ function filterRules(rules: CSSRuleList): string {
   for (const rule of Array.from(rules)) {
     if (rule instanceof CSSStyleRule) {
       const selectors = splitSelectors(rule.selectorText);
-      if (selectors.length && selectors.every((s) => SCOPED_SELECTOR.test(s)) && !UNSAFE_CSS.test(rule.cssText)) {
+      // 중첩 규칙(.lw-detail { & ~ * {...} })은 안쪽 선택자를 따로 검사하기 어려우므로 규칙째 버린다.
+      const nested = (rule as CSSStyleRule & { cssRules?: CSSRuleList }).cssRules;
+      if (
+        selectors.length &&
+        selectors.every((s) => SCOPED_SELECTOR.test(s)) &&
+        !SHADOW_ESCAPE.test(rule.selectorText) &&
+        !(nested && nested.length) &&
+        !UNSAFE_CSS.test(rule.cssText)
+      ) {
         out += rule.cssText + '\n';
       }
       continue;
@@ -67,7 +95,7 @@ function filterRules(rules: CSSRuleList): string {
       const group = rule as CSSGroupingRule;
       const inner = filterRules(group.cssRules);
       const prelude = rule.cssText.slice(0, rule.cssText.indexOf('{')).trim();
-      if (inner && prelude && !UNSAFE_CSS.test(prelude)) out += `${prelude} {\n${inner}}\n`;
+      if (inner && prelude && !UNSAFE_CSS.test(prelude) && !SHADOW_ESCAPE.test(prelude)) out += `${prelude} {\n${inner}}\n`;
     }
     // 그 밖의 규칙(@import, @font-face, @keyframes, @page, @layer 등)은 버린다.
   }
@@ -94,6 +122,13 @@ function ensureHooks() {
     if (data.attrName === 'style' && UNSAFE_CSS.test(data.attrValue)) {
       data.keepAttr = false;
     }
+    if (data.attrName === 'src' && !isAllowedImageSrc(data.attrValue)) {
+      data.keepAttr = false;
+    }
+    // 편집기 링크의 새 창 열기만 허용한다(target="_blank" 외 값은 지움).
+    if (data.attrName === 'target' && data.attrValue !== '_blank') {
+      data.keepAttr = false;
+    }
   });
   // 새 창 링크는 opener를 넘기지 않게 한다.
   DOMPurify.addHook('afterSanitizeAttributes', (node) => {
@@ -111,6 +146,8 @@ export function sanitizeDetailHtml(html: string | null | undefined): string {
     FORCE_BODY: true,
     ADD_TAGS: ['style'],
     FORBID_TAGS,
+    FORBID_ATTR,
+    ADD_ATTR: ['target'],
     ALLOW_DATA_ATTR: true,
     RETURN_DOM_FRAGMENT: true,
   }) as DocumentFragment;

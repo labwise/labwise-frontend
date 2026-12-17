@@ -4,17 +4,19 @@
 // 디자인 상세페이지(.lw-detail) HTML은 편집기에 넣으면 스타일이 지워지므로 여기서 그대로 다룬다.
 // - HTML 파일을 불러오거나 붙여 넣는다. 문서 전체를 넣으면 <style>과 본문만 남긴다.
 // - 상대 경로 이미지(images/...)는 하나씩 업로드해 주소를 바꾼다.
-// - 미리보기는 상품 화면과 같은 정리(sanitize)를 거친 결과다.
+// - 미리보기는 상품 화면과 같은 IsolatedHtml(정리 + Shadow DOM 격리)로 그린다.
+// - 이미지 업로드가 끝나면 그때의 최신 내용에서 주소만 바꾼다. 업로드 중 문서를 바꾸거나(불러오기·붙여넣기),
+//   입력 방식을 바꿔 이 칸이 사라졌으면 늦게 온 응답은 버린다.
 
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Upload, FileCode, Eye, EyeOff } from 'lucide-react';
 import {
   findRelativeImageSources,
   isDesignedDetailHtml,
   normalizeDetailHtml,
   replaceImageSource,
-  sanitizeDetailHtml,
 } from '@/lib/detail-html';
+import IsolatedHtml from '@/components/ui/IsolatedHtml';
 
 interface Props {
   value: string;
@@ -29,15 +31,33 @@ export default function DetailHtmlInput({ value, onChange, onImageUpload }: Prop
   const fileRef = useRef<HTMLInputElement>(null);
   const imageRef = useRef<HTMLInputElement>(null);
   const pendingSrc = useRef<string | null>(null);
+  // 최신 입력값과 문서 세대(불러오기·통째 붙여넣기마다 1 증가). 비동기 업로드가 끝났을 때 이 둘을 기준으로 판단한다.
+  const latest = useRef(value);
+  const docGen = useRef(0);
+  const alive = useRef(true);
+  useLayoutEffect(() => {
+    latest.current = value; // 부모가 바꾼 값(AI 생성 등)도 따라간다
+  }, [value]);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const replaceDocument = (html: string) => {
+    docGen.current += 1;
+    latest.current = html;
+    onChange(html);
+  };
 
   const relativeImages = useMemo(() => findRelativeImageSources(value), [value]);
-  const previewHtml = useMemo(() => (preview ? sanitizeDetailHtml(value) : ''), [preview, value]);
   const designed = isDesignedDetailHtml(value);
 
   const loadFile = async (file: File) => {
     setError('');
     try {
-      onChange(normalizeDetailHtml(await file.text()));
+      replaceDocument(normalizeDetailHtml(await file.text()));
     } catch {
       setError('HTML 파일을 읽지 못했습니다.');
     }
@@ -54,13 +74,24 @@ export default function DetailHtmlInput({ value, onChange, onImageUpload }: Prop
     if (!src) return;
     setError('');
     setBusySrc(src);
+    const gen = docGen.current;
     try {
       const url = await onImageUpload(file);
-      onChange(replaceImageSource(value, src, url));
+      if (!alive.current) return; // 입력 방식이 바뀌어 이 칸이 사라짐
+      if (gen !== docGen.current) {
+        setError(`업로드 중 문서가 바뀌어 ${src} 주소를 바꾸지 않았습니다. 다시 올려 주세요.`);
+        return;
+      }
+      const current = latest.current;
+      const next = replaceImageSource(current, src, url);
+      if (next !== current) {
+        latest.current = next;
+        onChange(next);
+      }
     } catch {
-      setError(`이미지 업로드에 실패했습니다: ${src}`);
+      if (alive.current) setError(`이미지 업로드에 실패했습니다: ${src}`);
     } finally {
-      setBusySrc(null);
+      if (alive.current) setBusySrc(null);
     }
   };
 
@@ -112,12 +143,15 @@ export default function DetailHtmlInput({ value, onChange, onImageUpload }: Prop
 
       <textarea
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) => {
+          latest.current = e.target.value;
+          onChange(e.target.value);
+        }}
         onPaste={(e) => {
           const text = e.clipboardData.getData('text/plain');
           if (/<html[\s>]|<!doctype/i.test(text) && !value.trim()) {
             e.preventDefault();
-            onChange(normalizeDetailHtml(text));
+            replaceDocument(normalizeDetailHtml(text));
           }
         }}
         rows={14}
@@ -155,15 +189,11 @@ export default function DetailHtmlInput({ value, onChange, onImageUpload }: Prop
 
       {preview && (
         <div className="max-h-[640px] overflow-auto rounded-lg border border-gray-200 bg-gray-50 p-2">
-          {previewHtml ? (
-            designed ? (
-              <div className="detail-html" dangerouslySetInnerHTML={{ __html: previewHtml }} />
-            ) : (
-              <div className="rich-content bg-white p-4 text-sm text-gray-700" dangerouslySetInnerHTML={{ __html: previewHtml }} />
-            )
-          ) : (
-            <p className="p-4 text-xs text-gray-400">미리볼 내용이 없습니다.</p>
-          )}
+          <IsolatedHtml
+            html={value}
+            plainClassName="bg-white p-4 text-sm text-gray-700"
+            empty={<p className="p-4 text-xs text-gray-400">미리볼 내용이 없습니다.</p>}
+          />
         </div>
       )}
     </div>

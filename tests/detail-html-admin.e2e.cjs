@@ -20,6 +20,8 @@ async function setup(browser, product) {
   });
   const uploads = [];
   let saved = null;
+  const saves = [];
+  let hold = null; // 업로드 응답을 붙잡아 두는 문(지연 시험용)
   await ctx.route('**/*', async (route) => {
     const req = route.request();
     const url = req.url();
@@ -27,6 +29,7 @@ async function setup(browser, product) {
     if (url.startsWith(`${BASE}/api/admin/uploads/image`)) {
       const n = uploads.length + 1;
       uploads.push(n);
+      if (hold) await hold.promise;
       return json({ url: `https://cdn.lwtest.local/uploads/${n}.jpg` });
     }
     if (url.startsWith(`${BASE}/api/admin/categories`)) return json(CATEGORIES);
@@ -34,6 +37,7 @@ async function setup(browser, product) {
     if (product && url.startsWith(`${BASE}/api/admin/products/${product.id}`) && req.method() === 'GET') return json(product);
     if (url.startsWith(`${BASE}/api/admin/products`) && ['PUT', 'PATCH', 'POST'].includes(req.method())) {
       saved = req.postDataJSON();
+      if (!/\/images$/.test(url)) saves.push({ method: req.method(), url, body: saved });
       return json({ id: 'p-new', ...saved });
     }
     if (url.startsWith(`${BASE}/api/`)) return json({}, 200);
@@ -43,10 +47,39 @@ async function setup(browser, product) {
   const page = await ctx.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
-  return { ctx, page, uploads, errors, getSaved: () => saved };
+  const holdUploads = () => {
+    let release;
+    hold = { promise: new Promise((r) => { release = r; }) };
+    return () => { hold = null; release(); };
+  };
+  return { ctx, page, uploads, errors, saves, holdUploads, getSaved: () => saved };
 }
 
+const TA = 'textarea[aria-label="상세 설명 HTML"]';
+const taValue = (page) => page.locator(TA).inputValue();
+// 상대 이미지 하나의 업로드를 시작한다(응답은 hold로 붙잡혀 있을 수 있음)
+async function startUpload(page, src, file) {
+  await page.locator('li', { hasText: src }).getByRole('button', { name: '업로드' }).click();
+  await page.locator('input[type=file][accept="image/*"]').last().setInputFiles(file || path.join(imageDir, src.replace(/^images\//, '')));
+}
+async function waitUploads(uploads, n) {
+  for (let i = 0; i < 100 && uploads.length < n; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(uploads.length >= n, `upload request ${n} arrived`);
+}
+// 신규 등록 화면의 필수 칸 채우기
+async function fillRequired(page) {
+  for (const input of await page.locator('form input[required]').all()) {
+    const type = await input.getAttribute('type');
+    if (!(await input.inputValue())) await input.fill(type === 'number' ? '1000' : `t-${Date.now()}`);
+  }
+  await page.locator('select:has(option[value="c1"])').first().selectOption('c1');
+}
+const ALT_DOC = '<style>.lw-detail .alt{color:rgb(7,8,9)}</style>\n<article class="lw-detail"><p class="alt">교체된 문서</p><img src="images/alt.jpg"></article>';
+const FIXED = '<div id="fixed-overlay" style="position: fixed; inset: 0; z-index: 99999; background: rgba(255,0,0,.5)">고정 덮개</div>';
+
 (async () => {
+  const altFile = path.join(require('os').tmpdir(), `lw016-alt-${process.pid}.html`);
+  fs.writeFileSync(altFile, ALT_DOC);
   const browser = await chromium.launch({ executablePath: CHROME });
   const out = {};
   try {
@@ -113,6 +146,132 @@ async function setup(browser, product) {
       assert.strictEqual(out.plainOpensEditor, 'true');
       await ctx.close();
     }
+    // 4. 업로드 지연 중 편집 → 최신 편집 보존 + 주소 교체 / 문서 교체 → 늦은 응답 무시 / 저장 요청 description 확인 / 미리보기 고정 요소
+    {
+      const { ctx, page, uploads, errors, saves, holdUploads } = await setup(browser, null);
+      await page.goto(`${BASE}/admin/products/new`, { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: 'HTML 직접 입력' }).click();
+      await page.locator('input[type=file][accept*="text/html"]').setInputFiles(htmlFile);
+      await page.waitForFunction((s) => document.querySelector(s).value.includes('lw-detail'), TA);
+      const rel = await page.locator('code').allTextContents();
+
+      // 4-1. 지연 중 입력
+      let release = holdUploads();
+      await startUpload(page, rel[0]);
+      await waitUploads(uploads, 1);
+      await page.locator(TA).focus();
+      await page.keyboard.press('Control+End');
+      await page.keyboard.type('<p>업로드 중 추가한 문단</p>');
+      release();
+      await page.waitForFunction(([s, src]) => !document.querySelector(s).value.includes(`src="${src}"`), [TA, rel[0]]);
+      const v1 = await taValue(page);
+      out.editDuringUpload = { keptTyped: v1.includes('<p>업로드 중 추가한 문단</p>'), replaced: v1.includes('https://cdn.lwtest.local/uploads/1.jpg') };
+      assert.ok(out.editDuringUpload.keptTyped && out.editDuringUpload.replaced, 'latest edit kept and src replaced');
+
+      // 4-2. 나머지 업로드(정상)
+      for (const src of rel.slice(1)) {
+        await startUpload(page, src);
+        await page.waitForFunction(([s, x]) => !document.querySelector(s).value.includes(`src="${x}"`), [TA, src]);
+      }
+      // 4-3. 미리보기: 고정 요소가 미리보기 상자 밖(관리자 화면)을 덮지 않는다
+      await page.locator(TA).focus();
+      await page.keyboard.press('Control+End');
+      await page.keyboard.type(FIXED);
+      await page.getByRole('button', { name: '미리보기' }).click();
+      await page.waitForFunction(() => { const h = document.querySelector('.detail-host'); return h && h.shadowRoot && h.shadowRoot.querySelector('#fixed-overlay'); });
+      out.preview = await page.evaluate(() => {
+        const host = document.querySelector('.detail-host');
+        host.scrollIntoView();
+        window.scrollTo(0, 0);
+        const hr = host.getBoundingClientRect();
+        const o = host.shadowRoot.querySelector('#fixed-overlay').getBoundingClientRect();
+        const hit = document.elementFromPoint(20, 20);
+        return { kind: host.dataset.detailKind, lightChildren: host.childElementCount, topHitIsHost: hit === host,
+          inside: o.top >= hr.top - 1 && o.left >= hr.left - 1 && o.bottom <= hr.bottom + 1 && o.right <= hr.right + 1,
+          article: !!host.shadowRoot.querySelector('article.lw-detail') };
+      });
+      assert.ok(out.preview.kind === 'designed' && out.preview.lightChildren === 0 && out.preview.article, 'preview isolated');
+      assert.ok(!out.preview.topHitIsHost && out.preview.inside, 'preview fixed element contained');
+
+      // 4-4. 신규 등록 저장 요청의 description
+      const expected = await taValue(page);
+      out.raceErrors = [...errors];
+      await fillRequired(page);
+      await page.getByRole('button', { name: '상품 등록' }).click();
+      for (let i = 0; i < 100 && !saves.length; i++) await page.waitForTimeout(50);
+      const post = saves.find((x) => x.method === 'POST');
+      out.newSave = { method: post && post.method, equal: !!post && post.body.description === expected,
+        hasStyle: !!post && post.body.description.startsWith('<style>'), cdn: post ? (post.body.description.match(/cdn\.lwtest\.local\/uploads\//g) || []).length : 0,
+        relative: post ? (post.body.description.match(/src="images\//g) || []).length : -1, typed: !!post && post.body.description.includes('업로드 중 추가한 문단') };
+      assert.ok(out.newSave.equal && out.newSave.hasStyle && out.newSave.cdn === 5 && out.newSave.relative === 0 && out.newSave.typed, 'POST description is the edited html');
+      assert.deepStrictEqual(out.raceErrors, [], 'no page errors before save');
+      await ctx.close();
+    }
+    // 5. 업로드 지연 중 문서 교체 → 늦은 응답이 새 문서를 바꾸지 않는다
+    {
+      const { ctx, page, uploads, holdUploads } = await setup(browser, null);
+      await page.goto(`${BASE}/admin/products/new`, { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: 'HTML 직접 입력' }).click();
+      await page.locator('input[type=file][accept*="text/html"]').setInputFiles(htmlFile);
+      await page.waitForFunction((s) => document.querySelector(s).value.includes('lw-detail'), TA);
+      const rel = await page.locator('code').allTextContents();
+      const release = holdUploads();
+      await startUpload(page, rel[0]);
+      await waitUploads(uploads, 1);
+      await page.locator('input[type=file][accept*="text/html"]').setInputFiles(altFile);
+      await page.waitForFunction((s) => document.querySelector(s).value.includes('교체된 문서'), TA);
+      release();
+      await page.getByText('업로드 중 문서가 바뀌어').waitFor({ timeout: 5000 });
+      await page.waitForTimeout(300);
+      const v = await taValue(page);
+      out.replaceDuringUpload = { unchanged: v === ALT_DOC, noCdn: !v.includes('cdn.lwtest.local'), busyCleared: await page.getByRole('button', { name: '업로드' }).first().isEnabled() };
+      assert.ok(out.replaceDuringUpload.unchanged && out.replaceDuringUpload.noCdn, 'late response ignored after document replace');
+      assert.ok(out.replaceDuringUpload.busyCleared, 'upload button usable again');
+      await ctx.close();
+    }
+    // 6. 업로드 지연 중 입력 방식 전환(편집기) → 늦은 응답이 내용을 바꾸지 않는다
+    {
+      const { ctx, page, uploads, errors, saves, holdUploads } = await setup(browser, null);
+      await page.goto(`${BASE}/admin/products/new`, { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: 'HTML 직접 입력' }).click();
+      await page.locator(TA).fill(ALT_DOC);
+      const release = holdUploads();
+      await startUpload(page, 'images/alt.jpg', path.join(imageDir, fs.readdirSync(imageDir).find((f) => f.endsWith('.jpg'))));
+      await waitUploads(uploads, 1);
+      page.once('dialog', (d) => d.accept());
+      await page.getByRole('button', { name: '편집기', exact: true }).click();
+      await page.waitForSelector('.ProseMirror');
+      release();
+      await page.waitForTimeout(800);
+      const errsBeforeSave = [...errors];
+      await fillRequired(page);
+      await page.getByRole('button', { name: '상품 등록' }).click();
+      for (let i = 0; i < 100 && !saves.length; i++) await page.waitForTimeout(50);
+      const post = saves.find((x) => x.method === 'POST');
+      out.switchDuringUpload = { saved: !!post, noLateUrl: !!post && !post.body.description.includes('cdn.lwtest.local'), errors: errsBeforeSave };
+      assert.ok(out.switchDuringUpload.saved && out.switchDuringUpload.noLateUrl, 'late response ignored after mode switch');
+      assert.deepStrictEqual(errsBeforeSave, [], 'no page errors after unmount');
+      await ctx.close();
+    }
+    // 7. 수정 화면 저장 요청의 description
+    {
+      const product = { id: 'p-3', name: '세미 마이크로 큐벳', slug: 's3', categoryId: 'c1', price: 23100, stockQuantity: 0, minOrderQty: 1,
+        description: '<style>.lw-detail .x{color:red}</style><article class="lw-detail"><h2>제목</h2></article>', images: [], isActive: false, isDisplayed: false, isOnSale: false };
+      const { ctx, page, saves } = await setup(browser, product);
+      await page.goto(`${BASE}/admin/products/p-3/edit`, { waitUntil: 'networkidle' });
+      await page.waitForSelector(TA, { timeout: 15000 });
+      await page.locator(TA).focus();
+      await page.keyboard.press('Control+End');
+      await page.keyboard.type('<p>수정 문단</p>');
+      const expected = await taValue(page);
+      await page.getByRole('button', { name: '저장', exact: true }).click();
+      for (let i = 0; i < 100 && !saves.length; i++) await page.waitForTimeout(50);
+      const put = saves.find((x) => x.method === 'PUT');
+      out.editSave = { method: put && put.method, url: put && put.url.replace(BASE, ''), equal: !!put && put.body.description === expected,
+        kept: !!put && put.body.description.startsWith(product.description) && put.body.description.endsWith('<p>수정 문단</p>') };
+      assert.ok(out.editSave.equal && out.editSave.kept, 'PUT description is the edited html');
+      await ctx.close();
+    }
     console.log(JSON.stringify(out, null, 1));
     console.log('PASS');
   } catch (e) {
@@ -120,6 +279,7 @@ async function setup(browser, product) {
     console.error('FAIL:', e.message);
     process.exitCode = 1;
   } finally {
+    fs.rmSync(altFile, { force: true });
     await browser.close();
   }
 })();
