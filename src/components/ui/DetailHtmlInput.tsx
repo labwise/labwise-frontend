@@ -5,8 +5,9 @@
 // - HTML 파일을 불러오거나 붙여 넣는다. 문서 전체를 넣으면 <style>과 본문만 남긴다.
 // - 상대 경로 이미지(images/...)는 하나씩 업로드해 주소를 바꾼다.
 // - 미리보기는 상품 화면과 같은 IsolatedHtml(정리 + Shadow DOM 격리)로 그린다.
-// - 이미지 업로드가 끝나면 그때의 최신 내용에서 주소만 바꾼다. 업로드 중 문서를 바꾸거나(불러오기·붙여넣기),
-//   입력 방식을 바꿔 이 칸이 사라졌으면 늦게 온 응답은 버린다.
+// - 이미지 업로드가 끝나면 그때의 최신 내용에서 주소만 바꾼다. 업로드 중 문서를 바꾸거나(파일 불러오기, 빈 칸·전체 선택
+//   상태의 붙여넣기, 전체 삭제), 입력 방식을 바꿔 이 칸이 사라졌으면 늦게 온 응답은 버린다. 같은 경로를 쓰는 새 문서에
+//   이전 문서의 업로드 주소가 들어가지 않게 하기 위해서다. 부분 편집·부분 붙여넣기는 그대로 두고 주소를 바꾼다.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Upload, FileCode, Eye, EyeOff } from 'lucide-react';
@@ -144,14 +145,23 @@ export default function DetailHtmlInput({ value, onChange, onImageUpload }: Prop
       <textarea
         value={value}
         onChange={(e) => {
-          latest.current = e.target.value;
-          onChange(e.target.value);
+          const next = e.target.value;
+          // 전부 지우면(잘라내기 포함) 이전 문서는 끝난 것으로 본다. 그 문서의 늦은 업로드 응답은 버린다.
+          if (!next.trim() && latest.current.trim()) docGen.current += 1;
+          latest.current = next;
+          onChange(next);
         }}
         onPaste={(e) => {
+          const el = e.currentTarget;
           const text = e.clipboardData.getData('text/plain');
-          if (/<html[\s>]|<!doctype/i.test(text) && !value.trim()) {
+          // 빈 칸에 붙이거나 내용 전체를 선택한 채 붙이면 문서 교체다(완전한 HTML 문서든 본문 조각이든).
+          const whole = !el.value.trim() || (el.selectionStart === 0 && el.selectionEnd === el.value.length);
+          if (!whole) return; // 부분 붙여넣기는 편집으로 보고 진행 중 업로드를 유지한다
+          if (/<html[\s>]|<!doctype/i.test(text)) {
             e.preventDefault();
             replaceDocument(normalizeDetailHtml(text));
+          } else {
+            docGen.current += 1; // 본문 조각은 기본 붙여넣기 뒤 onChange가 최신값을 맞춘다
           }
         }}
         rows={14}

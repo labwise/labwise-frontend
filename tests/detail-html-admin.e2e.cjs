@@ -253,6 +253,29 @@ const FIXED = '<div id="fixed-overlay" style="position: fixed; inset: 0; z-index
       assert.deepStrictEqual(errsBeforeSave, [], 'no page errors after unmount');
       await ctx.close();
     }
+    // 6-1. 일반(편집기형) HTML 미리보기도 격리된다: 고정 요소가 관리자 화면을 덮지 않고, 정렬은 유지
+    {
+      const { ctx, page } = await setup(browser, null);
+      await page.goto(`${BASE}/admin/products/new`, { waitUntil: 'networkidle' });
+      await page.getByRole('button', { name: 'HTML 직접 입력' }).click();
+      await page.locator(TA).fill('<p style="text-align: center">가운데</p><style>body{display:none}</style>' + FIXED);
+      await page.getByRole('button', { name: '미리보기' }).click();
+      await page.waitForFunction(() => { const h = document.querySelector('.detail-host'); return h && h.shadowRoot && h.shadowRoot.querySelector('#fixed-overlay'); });
+      out.plainPreview = await page.evaluate(() => {
+        const host = document.querySelector('.detail-host');
+        window.scrollTo(0, 0);
+        const hr = host.getBoundingClientRect();
+        const o = host.shadowRoot.querySelector('#fixed-overlay').getBoundingClientRect();
+        const p = host.shadowRoot.querySelector('p');
+        return { kind: host.dataset.detailKind, lightChildren: host.childElementCount, topHitIsHost: document.elementFromPoint(20, 20) === host,
+          inside: o.top >= hr.top - 1 && o.left >= hr.left - 1 && o.bottom <= hr.bottom + 1 && o.right <= hr.right + 1,
+          textAlign: p && getComputedStyle(p).textAlign, bodyVisible: getComputedStyle(document.body).display !== 'none' };
+      });
+      assert.ok(out.plainPreview.kind === 'plain' && out.plainPreview.lightChildren === 0, 'plain preview isolated');
+      assert.ok(!out.plainPreview.topHitIsHost && out.plainPreview.inside && out.plainPreview.bodyVisible, 'plain preview fixed element contained');
+      assert.strictEqual(out.plainPreview.textAlign, 'center', 'plain preview alignment kept');
+      await ctx.close();
+    }
     // 7. 수정 화면 저장 요청의 description
     {
       const product = { id: 'p-3', name: '세미 마이크로 큐벳', slug: 's3', categoryId: 'c1', price: 23100, stockQuantity: 0, minOrderQty: 1,
@@ -271,6 +294,80 @@ const FIXED = '<div id="fixed-overlay" style="position: fixed; inset: 0; z-index
         kept: !!put && put.body.description.startsWith(product.description) && put.body.description.endsWith('<p>수정 문단</p>') };
       assert.ok(out.editSave.equal && out.editSave.kept, 'PUT description is the edited html');
       await ctx.close();
+    }
+    // 8. 같은 경로(images/1.jpg)를 쓰는 문서 A→B: 업로드 지연 중 변경 종류별로 늦은 응답 처리와 저장 본문 확인
+    //    문서 교체(전체 선택 붙여넣기·전체 삭제 후 붙여넣기, 완전한 HTML·본문 조각, 파일 불러오기) → 버림
+    //    부분 편집(부분 붙여넣기) → 주소 교체 + 편집 보존
+    {
+      const sampleImg = path.join(imageDir, fs.readdirSync(imageDir).find((f) => /\.(jpe?g|png)$/i.test(f)));
+      const DOC_A = '<style>.lw-detail .a{color:rgb(1,1,1)}</style>\n<article class="lw-detail"><p class="a">문서 A</p><img src="images/1.jpg"></article>';
+      const FRAG_B = '<article class="lw-detail"><p>문서 B</p><img src="images/1.jpg"></article>';
+      const FULL_B = '<!doctype html><html><head><style>.lw-detail .b{color:rgb(2,2,2)}</style></head><body>' + FRAG_B + '</body></html>';
+      const fileB = path.join(require('os').tmpdir(), `lw016-b-${process.pid}.html`);
+      fs.writeFileSync(fileB, FULL_B);
+      const paste = async (page, text) => {
+        await page.evaluate((t) => navigator.clipboard.writeText(t), text);
+        await page.keyboard.press('Control+V');
+      };
+      const actions = {
+        selectAllPasteFull: async (page) => { await page.keyboard.press('Control+A'); await paste(page, FULL_B); },
+        selectAllPasteFragment: async (page) => { await page.keyboard.press('Control+A'); await paste(page, FRAG_B); },
+        clearThenPasteFull: async (page) => { await page.keyboard.press('Control+A'); await page.keyboard.press('Delete'); await paste(page, FULL_B); },
+        clearThenPasteFragment: async (page) => { await page.keyboard.press('Control+A'); await page.keyboard.press('Delete'); await paste(page, FRAG_B); },
+        fileReplace: async (page) => { await page.locator('input[type=file][accept*="text/html"]').setInputFiles(fileB); },
+        partialPaste: async (page) => { await page.keyboard.press('Control+End'); await paste(page, '<p>부분 추가</p>'); },
+      };
+      out.samePath = {};
+      try {
+        let k = 0;
+        for (const [name, act] of Object.entries(actions)) {
+          for (const mode of ['new', 'edit']) {
+            k += 1;
+            const product = mode === 'edit' ? { id: `p-8-${k}`, name: '같은 경로', slug: `s8-${k}`, categoryId: 'c1', price: 1000, stockQuantity: 0, minOrderQty: 1,
+              description: DOC_A, images: [], isActive: false, isDisplayed: false, isOnSale: false } : null;
+            const { ctx, page, uploads, saves, holdUploads, errors } = await setup(browser, product);
+            await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: BASE });
+            if (mode === 'new') {
+              await page.goto(`${BASE}/admin/products/new`, { waitUntil: 'networkidle' });
+              await page.getByRole('button', { name: 'HTML 직접 입력' }).click();
+              await page.locator(TA).fill(DOC_A);
+            } else {
+              await page.goto(`${BASE}/admin/products/${product.id}/edit`, { waitUntil: 'networkidle' });
+              await page.waitForSelector(TA, { timeout: 15000 });
+            }
+            const release = holdUploads();
+            await startUpload(page, 'images/1.jpg', sampleImg);
+            await waitUploads(uploads, 1);
+            await page.locator(TA).focus();
+            await act(page);
+            if (name !== 'partialPaste') await page.waitForFunction((s) => document.querySelector(s).value.includes('문서 B'), TA);
+            const before = await taValue(page);
+            release();
+            // 늦은 응답이 도착해 처리될 시간(업로드 단추는 주소가 바뀌면 사라질 수 있어 고정 대기)
+            await page.waitForTimeout(700);
+            const v = await taValue(page);
+            const errorsBeforeSave = [...errors]; // 저장 뒤 목록 화면 이동은 가짜 API 밖이라 제외
+            if (mode === 'new') { await fillRequired(page); await page.getByRole('button', { name: '상품 등록' }).click(); }
+            else await page.getByRole('button', { name: '저장', exact: true }).click();
+            for (let i = 0; i < 100 && !saves.length; i++) await page.waitForTimeout(50);
+            const save = saves.find((x) => x.method === (mode === 'new' ? 'POST' : 'PUT'));
+            const r = { method: save && save.method, savedEqual: !!save && save.body.description === v, hasCdn: v.includes('cdn.lwtest.local'),
+              hasB: v.includes('문서 B'), relKept: v.includes('src="images/1.jpg"'), unchangedAfterLate: v === before, errors: errorsBeforeSave };
+            if (name === 'partialPaste') {
+              r.ok = r.hasCdn && !r.relKept && v.includes('<p>부분 추가</p>') && v.includes('문서 A');
+            } else {
+              r.ok = r.hasB && !r.hasCdn && r.relKept && r.unchangedAfterLate && !v.includes('문서 A');
+            }
+            out.samePath[`${name}:${mode}`] = r;
+            assert.ok(r.savedEqual, `${name}:${mode} saved description equals editor value`);
+            assert.ok(r.ok, `${name}:${mode} late upload handling`);
+            assert.deepStrictEqual(r.errors, [], `${name}:${mode} no page errors`);
+            await ctx.close();
+          }
+        }
+      } finally {
+        fs.rmSync(fileB, { force: true });
+      }
     }
     console.log(JSON.stringify(out, null, 1));
     console.log('PASS');

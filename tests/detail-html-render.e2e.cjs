@@ -192,13 +192,13 @@ async function run(browser, { width, description, mobile }) {
       await ctx.close();
     }
     // 2. 기존 편집기 HTML: 정렬·문단·링크·목록 유지 + 고정 요소·스타일 탈출 시도
-    {
+    for (const [width, mobile] of [[1280, false], [390, true]]) {
       const desc = '<p>일반 <strong>설명</strong></p><img src="http://lwtest.local/images/SRC-004-01-pair-front-side.jpg" data-align="center">'
         + '<p style="text-align: center">가운데</p><ul><li>하나</li><li>둘</li></ul><ol><li>첫째</li></ol>'
         + '<p><a id="plain-link" href="https://example.com/doc" target="_blank">문서 링크</a></p>'
         + '<div id="fixed-overlay" style="position: fixed; inset: 0; z-index: 99999; background: rgba(255,0,0,.5)">덮개</div>'
         + '<style>body { display: none } header { outline: 5px solid red }</style>';
-      const { ctx, page, errors } = await run(browser, { width: 1280, mobile: false, description: desc });
+      const { ctx, page, errors } = await run(browser, { width, mobile, description: desc });
       const h = await page.evaluate(inspectHost);
       const r = await page.evaluate(() => {
         const host = document.querySelector('.detail-host');
@@ -219,7 +219,7 @@ async function run(browser, { width, description, mobile }) {
           bodyVisible: getComputedStyle(document.body).display !== 'none' };
       });
       const hs = { ...h }; delete hs.css;
-      results.push({ case: 'editor-html', ...hs, ...r, errors });
+      results.push({ case: 'editor-html', width, ...hs, ...r, errors });
       assert.ok(h.shadow && h.kind === 'plain' && h.lightChildren === 0, 'plain content in shadow root');
       assert.ok(r.hasRich, 'rich-content styles applied');
       assert.strictEqual(r.align, 'center');
