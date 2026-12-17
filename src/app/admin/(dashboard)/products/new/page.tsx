@@ -6,6 +6,8 @@ import { Trash2, Upload, Loader2 } from 'lucide-react';
 import dynamic from 'next/dynamic';
 
 const RichTextEditor = dynamic(() => import('@/components/ui/RichTextEditor'), { ssr: false });
+import DetailHtmlInput from '@/components/ui/DetailHtmlInput';
+import { isDesignedDetailHtml } from '@/lib/detail-html';
 
 interface Category { id: string; name: string; parentId: string | null; children?: Category[]; }
 interface Group { id: string; name: string; pointRate: number; }
@@ -48,6 +50,16 @@ export default function NewProductPage() {
     isDisplayed: true,
     isOnSale: true,
   });
+
+  // 상세 설명 입력 방식(LW-20261217-016). 디자인 상세페이지(lw-detail)는 편집기에 넣으면 스타일이 지워지므로 HTML 입력으로 다룬다.
+  const [descMode, setDescMode] = useState<'editor' | 'html'>('editor');
+  const switchDescMode = (mode: 'editor' | 'html') => {
+    if (mode === descMode) return;
+    if (mode === 'editor' && isDesignedDetailHtml(form.description)
+      && !window.confirm('편집기로 바꾸면 디자인 상세페이지의 스타일과 배치가 지워질 수 있습니다. 바꿀까요?')) return;
+    setDescMode(mode);
+  };
+
 
   const price = Number(form.price) || 0;
   const costPrice = Number(form.costPrice) || 0;
@@ -368,6 +380,31 @@ export default function NewProductPage() {
                   {aiLoading ? 'AI 생성 중...' : 'AI로 설명 생성'}
                 </button>
               </div>
+              <div className="mb-2 flex gap-1 text-xs" role="group" aria-label="상세 설명 입력 방식">
+                {(['editor', 'html'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={descMode === mode}
+                    onClick={() => switchDescMode(mode)}
+                    className={`rounded-md px-2.5 py-1 font-medium ${descMode === mode ? 'bg-gray-900 text-white' : 'border border-gray-300 text-gray-600 hover:bg-gray-50'}`}
+                  >
+                    {mode === 'editor' ? '편집기' : 'HTML 직접 입력'}
+                  </button>
+                ))}
+              </div>
+              {descMode === 'html' ? (
+                <DetailHtmlInput
+                  value={form.description}
+                  onChange={(html) => set('description', html)}
+                  onImageUpload={async (file) => {
+                  const fd = new FormData();
+                  fd.append('file', file);
+                  const { data } = await adminApi.post('/admin/uploads/image', fd);
+                  return data.url;
+                }}
+                />
+              ) : (
               <RichTextEditor
                 value={form.description}
                 onChange={(html) => set('description', html)}
@@ -379,6 +416,7 @@ export default function NewProductPage() {
                 }}
                 placeholder="상품 상세 설명을 입력하세요. 이미지, 표, 링크 등을 삽입할 수 있습니다."
               />
+              )}
             </div>
             {field('SDS 파일 URL', 'sdsFileUrl')}
             {form.casNumber.trim() && !form.sdsFileUrl.trim() && form.isActive && form.isDisplayed && (

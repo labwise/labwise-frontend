@@ -74,6 +74,9 @@ body {
 .ProseMirror img[data-align="center"], .rich-content img[data-align="center"] { display: block; margin-left: auto; margin-right: auto; }
 .ProseMirror img[data-align="right"], .rich-content img[data-align="right"] { display: block; margin-left: auto; margin-right: 0; }
 
+/* Designed detail page HTML (.lw-detail). Its own CSS is scoped to .lw-detail; this box keeps it inside (LW-20261217-016). */
+.detail-html { position: relative; max-width: 860px; margin: 0 auto; overflow: clip; contain: layout paint; }
+
 /* Winner ticker scroll animation */
 @keyframes ticker {
   from { transform: translateX(0); }
