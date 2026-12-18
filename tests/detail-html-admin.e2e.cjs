@@ -59,7 +59,9 @@ const TA = 'textarea[aria-label="상세 설명 HTML"]';
 const taValue = (page) => page.locator(TA).inputValue();
 // 상대 이미지 하나의 업로드를 시작한다(응답은 hold로 붙잡혀 있을 수 있음)
 async function startUpload(page, src, file) {
-  await page.locator('li', { hasText: src }).getByRole('button', { name: '업로드' }).click();
+  // 목록 항목은 주소가 정확히(대소문자 포함) 같은 것만 고른다(images/1.jpg 와 images/1.JPG 구분)
+  const exact = new RegExp(`^${src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+  await page.locator('li').filter({ has: page.locator('code', { hasText: exact }) }).getByRole('button', { name: '업로드' }).click();
   await page.locator('input[type=file][accept="image/*"]').last().setInputFiles(file || path.join(imageDir, src.replace(/^images\//, '')));
 }
 async function waitUploads(uploads, n) {
@@ -367,6 +369,72 @@ const FIXED = '<div id="fixed-overlay" style="position: fixed; inset: 0; z-index
         }
       } finally {
         fs.rmSync(fileB, { force: true });
+      }
+    }
+    // 9. 이미지 주소 비교: 대소문자 구분, 양끝 공백, 중복, 대문자 IMG/SRC (신규 POST·수정 PUT 모두 예상 본문과 비교)
+    {
+      const sampleImg = path.join(imageDir, fs.readdirSync(imageDir).find((f) => /\.(jpe?g|png)$/i.test(f)));
+      const STYLE = '<style>.lw-detail .k{color:rgb(3,3,3)}</style>\n';
+      // 9-1. images/1.jpg 업로드 지연 중 확장자만 JPG로 고침 → 고친 경로 유지, 늦은 주소 안 들어감
+      const DOC_EXT = STYLE + '<article class="lw-detail"><p class="k">확장자</p><img src="images/1.jpg"></article>';
+      const EXPECT_EXT = DOC_EXT.replace('images/1.jpg', 'images/1.JPG');
+      // 9-2. 혼재·중복·공백·대문자: images/1.jpg 하나를 올리면 정확히 같은 주소만 모두 바뀐다
+      const DOC_MIX = STYLE + '<article class="lw-detail"><IMG SRC=" images/1.jpg " alt="a"><img src="images/1.jpg">'
+        + '<img src="images/1.JPG"><Img Src = \'images/1.jpg\'><img src="images/2.jpg"><p>images/1.jpg 글자</p></article>';
+      const mixExpect = (u) => STYLE + `<article class="lw-detail"><IMG SRC="${u}" alt="a"><img src="${u}">`
+        + `<img src="images/1.JPG"><Img Src = '${u}'><img src="images/2.jpg"><p>images/1.jpg 글자</p></article>`;
+      out.srcMatch = {};
+      let k = 0;
+      for (const mode of ['new', 'edit']) {
+        for (const kind of ['ext', 'mix']) {
+          k += 1;
+          const doc = kind === 'ext' ? DOC_EXT : DOC_MIX;
+          const product = mode === 'edit' ? { id: `p-9-${k}`, name: '주소 비교', slug: `s9-${k}`, categoryId: 'c1', price: 1000, stockQuantity: 0, minOrderQty: 1,
+            description: doc, images: [], isActive: false, isDisplayed: false, isOnSale: false } : null;
+          const { ctx, page, uploads, saves, holdUploads, errors } = await setup(browser, product);
+          if (mode === 'new') {
+            await page.goto(`${BASE}/admin/products/new`, { waitUntil: 'networkidle' });
+            await page.getByRole('button', { name: 'HTML 직접 입력' }).click();
+            await page.locator(TA).fill(doc);
+          } else {
+            await page.goto(`${BASE}/admin/products/${product.id}/edit`, { waitUntil: 'networkidle' });
+            await page.waitForSelector(TA, { timeout: 15000 });
+          }
+          const listed = await page.locator('code').allTextContents();
+          let expected;
+          if (kind === 'ext') {
+            const release = holdUploads();
+            await startUpload(page, 'images/1.jpg', sampleImg);
+            await waitUploads(uploads, 1);
+            // "images/1.jpg" 의 jpg 세 글자만 선택해 JPG로 친다(부분 편집)
+            await page.locator(TA).focus();
+            await page.evaluate((sel) => { const t = document.querySelector(sel); const i = t.value.indexOf('images/1.jpg') + 'images/1.'.length; t.setSelectionRange(i, i + 3); }, TA);
+            await page.keyboard.type('JPG');
+            release();
+            for (let i = 0; i < 60 && !(await page.getByRole('button', { name: '업로드' }).first().isEnabled()); i++) await page.waitForTimeout(50);
+            await page.waitForTimeout(300);
+            expected = EXPECT_EXT;
+          } else {
+            await startUpload(page, 'images/1.jpg', sampleImg);
+            await waitUploads(uploads, 1);
+            await page.waitForFunction((sel) => document.querySelector(sel).value.includes('cdn.lwtest.local'), TA);
+            expected = mixExpect(`https://cdn.lwtest.local/uploads/${uploads.length}.jpg`);
+          }
+          const v = await taValue(page);
+          const errsBeforeSave = [...errors]; // 저장 뒤 목록 화면은 모의 응답이라 그 오류는 보지 않는다
+          if (mode === 'new') { await fillRequired(page); await page.getByRole('button', { name: '상품 등록' }).click(); }
+          else await page.getByRole('button', { name: '저장', exact: true }).click();
+          for (let i = 0; i < 100 && !saves.length; i++) await page.waitForTimeout(50);
+          const save = saves.find((x) => x.method === (mode === 'new' ? 'POST' : 'PUT'));
+          const r = { listed, method: save && save.method, editorEqualsExpected: v === expected, savedEqualsExpected: !!save && save.body.description === expected,
+            noLateUrl: kind === 'ext' ? !v.includes('cdn.lwtest.local') : true, errors: errsBeforeSave };
+          out.srcMatch[`${kind}:${mode}`] = r;
+          if (kind === 'mix') assert.deepStrictEqual(listed, ['images/1.jpg', 'images/1.JPG', 'images/2.jpg'], `${kind}:${mode} listed (trimmed, case-sensitive, unique)`);
+          assert.ok(r.editorEqualsExpected, `${kind}:${mode} editor value equals expected:\n${v}\n---\n${expected}`);
+          assert.ok(r.savedEqualsExpected && r.noLateUrl, `${kind}:${mode} saved description equals expected`);
+          assert.deepStrictEqual(r.errors, [], `${kind}:${mode} no page errors`);
+          await ctx.close();
+        }
       }
     }
     console.log(JSON.stringify(out, null, 1));

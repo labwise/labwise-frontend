@@ -178,24 +178,29 @@ export function normalizeDetailHtml(raw: string): string {
   return `${styles}\n${doc.body.innerHTML.trim()}`.trim();
 }
 
-/** HTML 안의 상대 경로 이미지 주소 목록(업로드해서 바꿔야 하는 것) */
+// <img ... src="..."> 의 src 값. 태그·속성 이름은 대소문자를 가리지 않고(i), 값은 따옴표 안 그대로 잡는다.
+// 목록과 교체가 같은 정규식·같은 비교 기준(양끝 공백 제거, 대소문자 구분)을 쓴다.
+const IMG_SRC = /(<img\b[^>]*?\ssrc\s*=\s*)(["'])(.*?)\2/gi;
+
+/** HTML 안의 상대 경로 이미지 주소 목록(업로드해서 바꿔야 하는 것). 주소는 양끝 공백을 뺀 값, 대소문자 구분. */
 export function findRelativeImageSources(html: string): string[] {
   const found = new Set<string>();
-  const re = /<img\b[^>]*?\ssrc\s*=\s*(["'])(.*?)\1/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(html))) {
-    const src = m[2].trim();
+  for (const m of html.matchAll(IMG_SRC)) {
+    const src = m[3].trim();
     if (src && !/^(https?:)?\/\//i.test(src) && !src.startsWith('/') && !/^data:/i.test(src)) found.add(src);
   }
   return Array.from(found);
 }
 
-/** 이미지 주소 하나를 바꾼다(같은 주소가 여러 번 있으면 모두) */
+/**
+ * 이미지 주소 하나를 바꾼다. 같은 주소의 이미지는 모두 바꾸고, 다른 주소와 나머지 HTML은 그대로 둔다.
+ * 주소 비교는 양끝 공백을 뺀 값끼리 대소문자를 구분해 정확히 같을 때만(images/1.jpg ≠ images/1.JPG).
+ */
 export function replaceImageSource(html: string, from: string, to: string): string {
-  const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return html.replace(
-    new RegExp(`(<img\\b[^>]*?\\ssrc\\s*=\\s*)(["'])${escaped}\\2`, 'gi'),
-    (_m, head: string, quote: string) => `${head}${quote}${to}${quote}`,
+  const target = from.trim();
+  if (!target) return html;
+  return html.replace(IMG_SRC, (m, head: string, quote: string, value: string) =>
+    value.trim() === target ? `${head}${quote}${to}${quote}` : m,
   );
 }
 
