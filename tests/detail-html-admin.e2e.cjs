@@ -437,6 +437,65 @@ const FIXED = '<div id="fixed-overlay" style="position: fixed; inset: 0; z-index
         }
       }
     }
+    // 10. 실제 <img>의 src 속성만 식별: 다른 속성값 안의 src 글자(따옴표 반대 구성 포함)·속성 순서·src 없는 img (신규 POST·수정 PUT)
+    {
+      const sampleImg = path.join(imageDir, fs.readdirSync(imageDir).find((f) => /\.(jpe?g|png)$/i.test(f)));
+      const STYLE = '<style>.lw-detail .q{color:rgb(4,4,4)}</style>\n';
+      const parts = (u1, u2, u4) => [
+        `<img alt='example src="images/1.jpg"' src="${u2}">`,
+        `<img src="${u1}">`,
+        `<img title="src=images/1.jpg" data-src="images/1.jpg" alt="example src='images/4.jpg'" src='${u4}' data-x='src="images/4.jpg"'>`,
+        `<img alt='src="images/5.jpg"' data-src="images/5.jpg">`,
+        '<p class="q">src="images/1.jpg" 글자</p>',
+      ];
+      const make = (u1, u2, u4) => STYLE + '<article class="lw-detail">' + parts(u1, u2, u4).join('') + '</article>';
+      const DOC = make('images/1.jpg', 'images/2.jpg', 'images/4.jpg');
+      const cdn = (n) => `https://cdn.lwtest.local/uploads/${n}.jpg`;
+      out.attrBoundary = {};
+      let k = 0;
+      for (const mode of ['new', 'edit']) {
+        k += 1;
+        const product = mode === 'edit' ? { id: `p-10-${k}`, name: '속성 경계', slug: `s10-${k}`, categoryId: 'c1', price: 1000, stockQuantity: 0, minOrderQty: 1,
+          description: DOC, images: [], isActive: false, isDisplayed: false, isOnSale: false } : null;
+        const { ctx, page, uploads, saves, errors } = await setup(browser, product);
+        if (mode === 'new') {
+          await page.goto(`${BASE}/admin/products/new`, { waitUntil: 'networkidle' });
+          await page.getByRole('button', { name: 'HTML 직접 입력' }).click();
+          await page.locator(TA).fill(DOC);
+        } else {
+          await page.goto(`${BASE}/admin/products/${product.id}/edit`, { waitUntil: 'networkidle' });
+          await page.waitForSelector(TA, { timeout: 15000 });
+        }
+        const listed = await page.locator('code').allTextContents();
+        // 1.jpg 먼저: alt 안 글자는 그대로, 별도 img만 바뀐다
+        await startUpload(page, 'images/1.jpg', sampleImg);
+        await page.waitForFunction(([s, u]) => document.querySelector(s).value.includes(u), [TA, cdn(1)]);
+        const afterOne = await taValue(page);
+        await startUpload(page, 'images/2.jpg', sampleImg);
+        await page.waitForFunction(([s, u]) => document.querySelector(s).value.includes(u), [TA, cdn(2)]);
+        await startUpload(page, 'images/4.jpg', sampleImg);
+        await page.waitForFunction(([s, u]) => document.querySelector(s).value.includes(u), [TA, cdn(3)]);
+        const v = await taValue(page);
+        const listedAfter = await page.locator('code').allTextContents();
+        const expected = make(cdn(1), cdn(2), cdn(3));
+        const errsBeforeSave = [...errors];
+        if (mode === 'new') { await fillRequired(page); await page.getByRole('button', { name: '상품 등록' }).click(); }
+        else await page.getByRole('button', { name: '저장', exact: true }).click();
+        for (let i = 0; i < 100 && !saves.length; i++) await page.waitForTimeout(50);
+        const save = saves.find((x) => x.method === (mode === 'new' ? 'POST' : 'PUT'));
+        const r = { listed, listedAfter, uploads: uploads.length, afterOneOk: afterOne === make(cdn(1), 'images/2.jpg', 'images/4.jpg'),
+          editorEqualsExpected: v === expected, method: save && save.method, savedEqualsExpected: !!save && save.body.description === expected, errors: errsBeforeSave };
+        out.attrBoundary[mode] = r;
+        assert.deepStrictEqual(listed, ['images/2.jpg', 'images/1.jpg', 'images/4.jpg'], `${mode}: only real img src listed (no alt/title/data-*, no 5.jpg)`);
+        assert.ok(r.afterOneOk, `${mode}: 1.jpg upload kept alt text and changed only the real img\n${afterOne}`);
+        assert.ok(r.editorEqualsExpected, `${mode}: editor value equals expected\n${v}\n---\n${expected}`);
+        assert.deepStrictEqual(listedAfter, [], `${mode}: nothing left to upload`);
+        assert.strictEqual(r.uploads, 3);
+        assert.ok(r.savedEqualsExpected, `${mode}: saved description equals expected`);
+        assert.deepStrictEqual(r.errors, [], `${mode}: no page errors`);
+        await ctx.close();
+      }
+    }
     console.log(JSON.stringify(out, null, 1));
     console.log('PASS');
   } catch (e) {

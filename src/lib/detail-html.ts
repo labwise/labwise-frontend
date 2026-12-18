@@ -178,30 +178,123 @@ export function normalizeDetailHtml(raw: string): string {
   return `${styles}\n${doc.body.innerHTML.trim()}`.trim();
 }
 
-// <img ... src="..."> 의 src 값. 태그·속성 이름은 대소문자를 가리지 않고(i), 값은 따옴표 안 그대로 잡는다.
-// 목록과 교체가 같은 정규식·같은 비교 기준(양끝 공백 제거, 대소문자 구분)을 쓴다.
-const IMG_SRC = /(<img\b[^>]*?\ssrc\s*=\s*)(["'])(.*?)\2/gi;
+// ── <img src> 식별 (LW-20261217-016) ──────────────────────────────────────────
+// 정규식 대신 HTML 시작 태그를 앞에서부터 읽으며 속성 경계(따옴표)를 HTML 규칙대로 구분한다.
+// 그래서 alt='… src="x" …' 처럼 다른 속성값 안의 글자를 src로 오인하지 않는다.
+// 목록(findRelativeImageSources)과 교체(replaceImageSource)는 이 함수 하나만 쓴다.
+// - 주석(<!-- -->)과 style·script·textarea·title 안쪽 글자는 태그로 보지 않는다.
+// - 태그·속성 이름은 대소문자 무시, src 값은 원문 그대로(대소문자 구분). 같은 이름 속성이 두 번이면 첫 번째만(HTML 규칙).
+// - 값은 큰따옴표·작은따옴표·따옴표 없음 세 형태를 모두 읽고, 값의 위치(start~end)만 돌려준다.
+interface ImgSrcSpan {
+  start: number; // 값 첫 글자 위치(따옴표 안쪽)
+  end: number; // 값 끝 다음 위치
+  value: string; // 원문 값
+  quote: '"' | "'" | '';
+}
 
-/** HTML 안의 상대 경로 이미지 주소 목록(업로드해서 바꿔야 하는 것). 주소는 양끝 공백을 뺀 값, 대소문자 구분. */
+const RAW_TEXT_TAGS = ['style', 'script', 'textarea', 'title'];
+const isSpace = (ch: string) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+
+function scanImgSrc(html: string): ImgSrcSpan[] {
+  const spans: ImgSrcSpan[] = [];
+  const lower = html.toLowerCase();
+  const n = html.length;
+  let i = 0;
+  while (i < n) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) break;
+    if (html.startsWith('<!--', lt)) {
+      const close = html.indexOf('-->', lt + 4);
+      i = close < 0 ? n : close + 3;
+      continue;
+    }
+    // 태그 이름
+    let p = lt + 1;
+    const closing = html[p] === '/';
+    if (closing) p++;
+    if (!/[a-zA-Z]/.test(html[p] ?? '')) {
+      i = lt + 1;
+      continue;
+    }
+    const nameStart = p;
+    while (p < n && !isSpace(html[p]) && html[p] !== '/' && html[p] !== '>') p++;
+    const tag = lower.slice(nameStart, p);
+    // 속성 읽기(따옴표 경계를 지켜 태그 끝 '>'를 찾는다)
+    let src: ImgSrcSpan | null = null;
+    let sawSrc = false;
+    while (p < n && html[p] !== '>') {
+      if (isSpace(html[p]) || html[p] === '/') {
+        p++;
+        continue;
+      }
+      const attrStart = p;
+      while (p < n && !isSpace(html[p]) && html[p] !== '/' && html[p] !== '>' && html[p] !== '=') p++;
+      const attr = lower.slice(attrStart, p);
+      while (p < n && isSpace(html[p])) p++;
+      if (html[p] !== '=') continue; // 값 없는 속성
+      p++;
+      while (p < n && isSpace(html[p])) p++;
+      let span: ImgSrcSpan;
+      const q = html[p];
+      if (q === '"' || q === "'") {
+        const close = html.indexOf(q, p + 1);
+        const end = close < 0 ? n : close;
+        span = { start: p + 1, end, value: html.slice(p + 1, end), quote: q };
+        p = close < 0 ? n : close + 1;
+      } else {
+        const vs = p;
+        while (p < n && !isSpace(html[p]) && html[p] !== '>') p++;
+        span = { start: vs, end: p, value: html.slice(vs, p), quote: '' };
+      }
+      if (attr === 'src' && !sawSrc) {
+        sawSrc = true;
+        src = span;
+      }
+    }
+    i = p + 1;
+    if (closing) continue;
+    if (tag === 'img' && src) spans.push(src);
+    // style·script 등 안쪽은 글자이므로 닫는 태그까지 건너뛴다
+    if (RAW_TEXT_TAGS.includes(tag)) {
+      const close = lower.indexOf(`</${tag}`, i);
+      i = close < 0 ? n : close;
+    }
+  }
+  return spans;
+}
+
+/** HTML 안의 상대 경로 이미지 주소 목록(업로드해서 바꿔야 하는 것). 실제 <img>의 src 값만, 양끝 공백을 뺀 값, 대소문자 구분. */
 export function findRelativeImageSources(html: string): string[] {
   const found = new Set<string>();
-  for (const m of html.matchAll(IMG_SRC)) {
-    const src = m[3].trim();
+  for (const { value } of scanImgSrc(html)) {
+    const src = value.trim();
     if (src && !/^(https?:)?\/\//i.test(src) && !src.startsWith('/') && !/^data:/i.test(src)) found.add(src);
   }
   return Array.from(found);
 }
 
 /**
- * 이미지 주소 하나를 바꾼다. 같은 주소의 이미지는 모두 바꾸고, 다른 주소와 나머지 HTML은 그대로 둔다.
- * 주소 비교는 양끝 공백을 뺀 값끼리 대소문자를 구분해 정확히 같을 때만(images/1.jpg ≠ images/1.JPG).
+ * 이미지 주소 하나를 바꾼다. 실제 <img>의 src 값이 (양끝 공백을 뺀 뒤 대소문자까지) 같은 것만 모두 바꾸고,
+ * 다른 속성값·글자·따옴표 형태 등 나머지 원문은 한 글자도 바꾸지 않는다.
  */
 export function replaceImageSource(html: string, from: string, to: string): string {
   const target = from.trim();
   if (!target) return html;
-  return html.replace(IMG_SRC, (m, head: string, quote: string, value: string) =>
-    value.trim() === target ? `${head}${quote}${to}${quote}` : m,
-  );
+  let out = html;
+  // 뒤에서부터 바꿔야 앞쪽 위치가 어긋나지 않는다
+  for (const span of scanImgSrc(html).reverse()) {
+    if (span.value.trim() !== target) continue;
+    let next = to;
+    if (span.quote === '"') next = to.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    else if (span.quote === "'") next = to.replace(/&/g, '&amp;').replace(/'/g, '&#39;');
+    else if (/[\s"'=<>`]/.test(to) || !to) {
+      // 따옴표 없는 값에 넣을 수 없는 글자가 있으면 큰따옴표로 감싼다
+      out = `${out.slice(0, span.start)}"${to.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"${out.slice(span.end)}`;
+      continue;
+    }
+    out = out.slice(0, span.start) + next + out.slice(span.end);
+  }
+  return out;
 }
 
 export const DETAIL_DESIGN_CLASS = DESIGN_CLASS;
