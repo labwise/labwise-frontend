@@ -707,3 +707,184 @@ simTest('if every timer stalls and the loop empties, exit is 2 with a no_result 
   const s2 = simBox(); try { s2.setMem(400 * 1024); const b = simRun(s2, 'switch-serial', { listMs: 999, stuck: [999, 150_000, 228_000] });
     assert.deepEqual([b.out.result, b.out.reason, b.out.recoveryRequired, b.status], ['HOLD', 'no_result', false, 2]); } finally { fs.rmSync(s2.R, { recursive: true, force: true }); }
 });
+// LW-20261218-009: the static favicon route handler's promoted APP_ROUTE cache pair (Next 16.4.6 promoteSeed).
+const { faviconCache, FAVICON_CACHE, FAVICON_SEED, digest: sha256hex } = require('./manifest.cjs');
+const FAV_KEY = '/route-cache/APP_ROUTE/' + sha256hex('/favicon.ico/route') + '/$/favicon.ico';
+const FAV_SEED_META = { status: 200, headers: { 'cache-control': 'public, max-age=0, must-revalidate', 'content-type': 'image/x-icon',
+  'x-next-cache-tags': '_N_T_/layout,_N_T_/favicon.ico/layout,_N_T_/favicon.ico/route,_N_T_/favicon.ico' },
+  routeCache: { key: FAV_KEY, owner: { kind: 'APP_ROUTE', sourceRoute: '/favicon.ico/route' }, isFallback: false } };
+const FAV_ICON = Buffer.from(Array.from({ length: 25931 }, (_, i) => (i * 31 + 7) & 255));
+function favFixture({ seedMeta = JSON.stringify(FAV_SEED_META), icon = FAV_ICON } = {}) {
+  const root = fixture();
+  writeAt(root, FAVICON_SEED + '.body', icon); writeAt(root, FAVICON_SEED + '.meta', seedMeta);
+  return { root, hash: create(root) };
+}
+// What Next writes on the first request: the body copied, the seed meta plus routeCacheLastModified (seed body mtime).
+function promote(root, over = {}) {
+  const lastModified = Math.round(fs.statSync(path.join(root, FAVICON_SEED + '.body')).mtimeMs);
+  const meta = over.metaText ?? JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(root, FAVICON_SEED + '.meta'), 'utf8')), routeCacheLastModified: lastModified });
+  if (over.body !== false) writeAt(root, FAVICON_CACHE + '.body', over.bodyBytes ?? fs.readFileSync(path.join(root, FAVICON_SEED + '.body')));
+  if (over.meta !== false) writeAt(root, FAVICON_CACHE + '.meta', meta);
+  return lastModified;
+}
+const pinnedOf = root => JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'))).files;
+const check = root => faviconCache(root, pinnedOf(root), files(root));
+const { files } = require('./manifest.cjs');
+test('favicon: cache path is the Next route-cache key of /favicon.ico/route', () => {
+  assert.equal(FAVICON_CACHE, 'dist/.next/server/route-cache/APP_ROUTE/adb2ea089a587cf57dd95fa5b11714bc555600b8777692e029801fce568a54ac/$/favicon.ico');
+  assert.equal(FAVICON_SEED, 'dist/.next/server/app/favicon.ico');
+});
+test('favicon: no promoted cache keeps the existing runtime and strict results', () => {
+  const { root, hash } = favFixture();
+  try { assert.equal(check(root), 'absent'); assert.equal(verify(root, hash), 8); assert.equal(verify(root, hash, true), 6); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+test('favicon: the exact promoted pair passes at runtime only; strict upload still refuses it', () => {
+  const { root, hash } = favFixture();
+  try { promote(root); assert.equal(check(root), 'ok'); assert.equal(verify(root, hash, true), 6);
+    assert.throws(() => verify(root, hash), /files_mismatch/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+test('favicon: the pair coexists with the existing APP_PAGE, images and fetch-cache allowances', () => {
+  const { root, hash } = favFixture();
+  try { promote(root); for (const file of routeData) writeAt(root, file, 'x');
+    writeAt(root, 'dist/.next/cache/images/k/a.webp', 'img'); writeAt(root, 'dist/.next/cache/fetch-cache/k', 'f');
+    assert.equal(verify(root, hash, true), 6); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+test('favicon: an allowed pair does not hide tampered code, helper or package files', () => {
+  for (const target of ['dist/server.js', 'dist/.next/BUILD_ID', 'dist/.next/static/app.js', 'dist/public/logo.svg', 'scripts/release/switch.cjs', 'scripts/release/manifest.cjs']) {
+    const { root, hash } = favFixture();
+    try { promote(root); fs.writeFileSync(path.join(root, target), 'tampered'); assert.throws(() => verify(root, hash, true), /files_mismatch/, target); }
+    finally { fs.rmSync(root, { recursive: true }); }
+  }
+});
+const metaWith = (root, edit) => { const m = { ...FAV_SEED_META, routeCacheLastModified: Math.round(fs.statSync(path.join(root, FAVICON_SEED + '.body')).mtimeMs) }; return edit(JSON.parse(JSON.stringify(m))); };
+const forged = {
+  'body changed by one byte': [root => { const b = Buffer.from(FAV_ICON); b[100] ^= 1; promote(root, { bodyBytes: b }); }, 'body'],
+  'body truncated': [root => promote(root, { bodyBytes: FAV_ICON.subarray(1) }), 'body'],
+  'meta status changed': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.status = 404, m))) }), 'meta_bytes'],
+  'meta status as string': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.status = '200', m))) }), 'meta_bytes'],
+  'meta content-type header changed': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.headers['content-type'] = 'text/html', m))) }), 'meta_bytes'],
+  'meta header added': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.headers['set-cookie'] = 'a=b', m))) }), 'meta_bytes'],
+  'meta header removed': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (delete m.headers['cache-control'], m))) }), 'meta_bytes'],
+  'meta routeCache key changed': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.routeCache.key += 'x', m))) }), 'meta_bytes'],
+  'meta routeCache isFallback changed': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.routeCache.isFallback = true, m))) }), 'meta_bytes'],
+  'meta extra key': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.cacheControl = { revalidate: 1 }, m))) }), 'meta_keys'],
+  'meta missing routeCacheLastModified': [root => promote(root, { metaText: JSON.stringify(FAV_SEED_META) }), 'meta_keys'],
+  'meta missing status': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (delete m.status, m))) }), 'meta_keys'],
+  'meta keys reordered': [root => promote(root, { metaText: JSON.stringify(metaWith(root, ({ headers, ...rest }) => ({ headers, ...rest }))) }), 'meta_keys'],
+  'meta duplicate key': [root => { const m = metaWith(root, x => x); promote(root, { metaText: JSON.stringify(m).replace('{"status":200,', '{"status":500,"status":200,') }); }, 'meta_bytes'],
+  'meta duplicate last-modified key': [root => { const m = metaWith(root, x => x); const t = JSON.stringify(m); promote(root, { metaText: t.slice(0, -1) + ',"routeCacheLastModified":' + m.routeCacheLastModified + '}' }); }, 'meta_bytes'],
+  'meta pretty-printed (set() format)': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => m), null, 2) }), 'meta_bytes'],
+  'meta trailing newline': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => m)) + '\n' }), 'meta_bytes'],
+  'meta lastModified as string': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.routeCacheLastModified = String(m.routeCacheLastModified), m))) }), 'meta_last_modified'],
+  'meta lastModified fractional': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.routeCacheLastModified += 0.5, m))) }), 'meta_last_modified'],
+  'meta lastModified negative': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.routeCacheLastModified = -1, m))) }), 'meta_last_modified'],
+  'meta lastModified not the seed mtime': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.routeCacheLastModified += 2, m))) }), 'meta_last_modified'],
+  'meta lastModified null': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => (m.routeCacheLastModified = null, m))) }), 'meta_last_modified'],
+  'meta not JSON (truncated)': [root => promote(root, { metaText: JSON.stringify(metaWith(root, m => m)).slice(0, -1) }), 'meta_keys'],
+  'meta JSON array': [root => promote(root, { metaText: '[]' }), 'meta_keys'],
+  'meta invalid UTF-8': [root => writeAt(root, FAVICON_CACHE + '.meta', Buffer.from([0x7b, 0xff, 0x7d])) || promote(root, { meta: false }), 'meta_encoding'],
+  'body alone': [root => promote(root, { meta: false }), 'unpaired'],
+  'meta alone': [root => promote(root, { body: false }), 'unpaired'],
+  'seed body changed after build': [root => { promote(root); fs.writeFileSync(path.join(root, FAVICON_SEED + '.body'), 'x'); }, 'seed'],
+  'seed meta changed after build': [root => { promote(root); fs.appendFileSync(path.join(root, FAVICON_SEED + '.meta'), ' '); }, 'seed'],
+  'seed body missing': [root => { promote(root); fs.unlinkSync(path.join(root, FAVICON_SEED + '.body')); }, 'seed'],
+  'seed meta missing': [root => { promote(root); fs.unlinkSync(path.join(root, FAVICON_SEED + '.meta')); }, 'seed'],
+};
+for (const [label, [forge, reason]] of Object.entries(forged)) test('favicon refuses: ' + label, () => {
+  const { root, hash } = favFixture();
+  try { forge(root); assert.equal(check(root), reason); assert.throws(() => verify(root, hash, true), /files_mismatch/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+for (const [label, seedMeta] of [
+  ['seed already carrying routeCacheLastModified', JSON.stringify({ ...FAV_SEED_META, routeCacheLastModified: 1 })],
+  ['seed with another route key', JSON.stringify({ ...FAV_SEED_META, routeCache: { ...FAV_SEED_META.routeCache, key: '/route-cache/APP_ROUTE/' + 'a'.repeat(64) + '/$/favicon.ico' } })],
+  ['seed with another owner', JSON.stringify({ ...FAV_SEED_META, routeCache: { ...FAV_SEED_META.routeCache, owner: { kind: 'APP_ROUTE', sourceRoute: '/icon/route' } } })],
+  ['seed with status 404', JSON.stringify({ ...FAV_SEED_META, status: 404 })],
+  ['seed with a non-string header', JSON.stringify({ ...FAV_SEED_META, headers: { 'x-a': ['1'] } })],
+  ['seed pretty-printed', JSON.stringify(FAV_SEED_META, null, 2)],
+  ['seed with an extra key', JSON.stringify({ ...FAV_SEED_META, cacheControl: { revalidate: false } })],
+]) test('favicon refuses an unexpected build seed: ' + label, () => {
+  const { root, hash } = favFixture({ seedMeta });
+  try { promote(root); assert.equal(check(root), 'seed_meta'); assert.throws(() => verify(root, hash, true), /files_mismatch/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+test('favicon refuses a pair when the build never had the favicon seed', () => {
+  const root = fixture();
+  try { const hash = create(root); writeAt(root, FAVICON_CACHE + '.body', FAV_ICON); writeAt(root, FAVICON_CACHE + '.meta', JSON.stringify({ ...FAV_SEED_META, routeCacheLastModified: 1 }));
+    assert.equal(check(root), 'seed'); assert.throws(() => verify(root, hash, true), /files_mismatch/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+for (const [label, file] of [
+  ['another owner hash', 'dist/.next/server/route-cache/APP_ROUTE/' + sha256hex('/icon.ico/route') + '/$/favicon.ico'],
+  ['an uppercase owner hash', 'dist/.next/server/route-cache/APP_ROUTE/' + sha256hex('/favicon.ico/route').toUpperCase() + '/$/favicon.ico'],
+  ['another page path', 'dist/.next/server/route-cache/APP_ROUTE/' + sha256hex('/favicon.ico/route') + '/$/icon.png'],
+  ['a nested page path', 'dist/.next/server/route-cache/APP_ROUTE/' + sha256hex('/favicon.ico/route') + '/$/x/favicon.ico'],
+  ['another APP_ROUTE (sitemap)', 'dist/.next/server/route-cache/APP_ROUTE/' + sha256hex('/sitemap.xml/route') + '/$/sitemap.xml'],
+  ['the APP_PAGE kind', 'dist/.next/server/route-cache/APP_PAGE/' + sha256hex('/favicon.ico/route') + '/$/favicon.ico'],
+  ['the PAGES kind', 'dist/.next/server/route-cache/PAGES/' + sha256hex('/favicon.ico/route') + '/$/favicon.ico'],
+  ['no $ prefix', 'dist/.next/server/route-cache/APP_ROUTE/' + sha256hex('/favicon.ico/route') + '/favicon.ico'],
+]) test('favicon refuses a correct-looking pair at ' + label, () => {
+  const { root, hash } = favFixture();
+  try { const m = JSON.stringify({ ...FAV_SEED_META, routeCacheLastModified: Math.round(fs.statSync(path.join(root, FAVICON_SEED + '.body')).mtimeMs) });
+    writeAt(root, file + '.body', FAV_ICON); writeAt(root, file + '.meta', m);
+    assert.equal(check(root), 'absent'); assert.throws(() => verify(root, hash, true), /files_mismatch/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+for (const [label, extra] of [['a leftover atomic temp file', '.body.0f8fad5b-d9cb-469f-a165-70867728950e.tmp'], ['a third sibling', '.rsc'], ['a .json sibling', '.json']])
+  test('favicon refuses the valid pair with ' + label + ' beside it', () => {
+    const { root, hash } = favFixture();
+    try { promote(root); writeAt(root, FAVICON_CACHE + extra, 'x'); assert.equal(check(root), 'ok'); assert.throws(() => verify(root, hash, true), /files_mismatch/); }
+    finally { fs.rmSync(root, { recursive: true }); }
+  });
+test('favicon refuses a pair whose bytes change between enumeration and the check', () => {
+  const { root, hash } = favFixture();
+  try { promote(root); const seen = files(root); const lm = JSON.parse(fs.readFileSync(path.join(root, FAVICON_CACHE + '.meta'))).routeCacheLastModified;
+    fs.writeFileSync(path.join(root, FAVICON_CACHE + '.meta'), JSON.stringify({ ...FAV_SEED_META, routeCacheLastModified: lm }) + ' ');
+    assert.equal(faviconCache(root, pinnedOf(root), seen), 'changed'); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+test('favicon refuses a pair once the seed body mtime no longer matches the recorded value', () => {
+  const { root, hash } = favFixture();
+  try { promote(root); const t = fs.statSync(path.join(root, FAVICON_SEED + '.body')).mtimeMs / 1000 + 5; fs.utimesSync(path.join(root, FAVICON_SEED + '.body'), t, t);
+    assert.equal(check(root), 'meta_last_modified'); assert.throws(() => verify(root, hash, true), /files_mismatch/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+test('favicon accepts both mtime roundings Node uses for lastModified (truncated and rounded)', () => {
+  const { root, hash } = favFixture();
+  try { const ms = 1766050000123.789; fs.utimesSync(path.join(root, FAVICON_SEED + '.body'), ms / 1000, ms / 1000);
+    const actualMs = fs.statSync(path.join(root, FAVICON_SEED + '.body')).mtimeMs;
+    for (const lm of [Math.trunc(actualMs), Math.round(actualMs)]) { promote(root, { metaText: JSON.stringify({ ...FAV_SEED_META, routeCacheLastModified: lm }) }); assert.equal(check(root), 'ok', String(lm)); assert.equal(verify(root, hash, true), 6); } }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+test('favicon: a pair already pinned by the build manifest stays under the exact comparison', () => {
+  const root = fixture();
+  try { writeAt(root, FAVICON_SEED + '.body', FAV_ICON); writeAt(root, FAVICON_SEED + '.meta', JSON.stringify(FAV_SEED_META)); promote(root);
+    const hash = create(root); assert.equal(check(root), 'pinned'); assert.equal(verify(root, hash, true), 8);
+    fs.appendFileSync(path.join(root, FAVICON_CACHE + '.meta'), ' '); assert.throws(() => verify(root, hash, true), /files_mismatch/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+test('favicon: a changed manifest.json is still refused before any cache rule', () => {
+  const { root, hash } = favFixture();
+  try { promote(root); fs.appendFileSync(path.join(root, 'manifest.json'), ' '); assert.throws(() => verify(root, hash, true), /manifest_hash/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+test('favicon refuses a linked owner directory', () => {
+  const { root, hash } = favFixture(), outside = fixture();
+  try { const dir = path.join(root, path.dirname(path.dirname(FAVICON_CACHE))); fs.mkdirSync(path.dirname(dir), { recursive: true });
+    fs.symlinkSync(outside, dir, process.platform === 'win32' ? 'junction' : 'dir'); assert.throws(() => verify(root, hash, true), /link/); }
+  finally { fs.rmSync(root, { recursive: true }); fs.rmSync(outside, { recursive: true }); }
+});
+test('favicon refuses a symbolic link in place of the cache body', { skip: process.platform === 'win32' && 'file symlinks need privileges on Windows' }, () => {
+  const { root, hash } = favFixture();
+  try { promote(root, { body: false }); fs.symlinkSync(path.join(root, FAVICON_SEED + '.body'), path.join(root, FAVICON_CACHE + '.body')); assert.throws(() => verify(root, hash, true), /link/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
+test('favicon refuses a directory in place of the cache meta', () => {
+  const { root, hash } = favFixture();
+  try { promote(root, { meta: false }); fs.mkdirSync(path.join(root, FAVICON_CACHE + '.meta')); writeAt(root, FAVICON_CACHE + '.meta/x', 'x');
+    assert.throws(() => verify(root, hash, true), /files_mismatch/); }
+  finally { fs.rmSync(root, { recursive: true }); }
+});
