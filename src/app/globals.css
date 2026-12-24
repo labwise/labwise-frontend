@@ -74,6 +74,11 @@ body {
 .ProseMirror img[data-align="center"], .rich-content img[data-align="center"] { display: block; margin-left: auto; margin-right: auto; }
 .ProseMirror img[data-align="right"], .rich-content img[data-align="right"] { display: block; margin-left: auto; margin-right: 0; }
 
+/* Product description box (LW-20261217-016). Content is drawn in a shadow root (IsolatedHtml);
+   containment keeps position: fixed and overflow inside this box. */
+.detail-host { position: relative; overflow: clip; contain: layout paint; isolation: isolate; }
+.detail-html { max-width: 860px; margin: 0 auto; }
+
 /* Winner ticker scroll animation */
 @keyframes ticker {
   from { transform: translateX(0); }

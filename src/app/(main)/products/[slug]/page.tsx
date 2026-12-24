@@ -12,6 +12,7 @@ import { formatPrice } from '@/lib/utils';
 import { useCartStore } from '@/store/cart.store';
 import { useAuthStore } from '@/store/auth.store';
 import { Button } from '@/components/ui/Button';
+import IsolatedHtml from '@/components/ui/IsolatedHtml';
 
 export default function ProductDetailPage() {
   const { slug } = useParams<{ slug: string }>();
@@ -30,6 +31,7 @@ export default function ProductDetailPage() {
   });
 
   const primaryImage = product?.images?.find((i) => i.isPrimary) ?? product?.images?.[0];
+  // 상세 설명은 화면에 넣기 전에 항상 정리한다(LW-20261217-016).
   const price = product?.effectivePrice ?? product?.price ?? 0;
 
   const handleAddToCart = async () => {
@@ -201,9 +203,9 @@ export default function ProductDetailPage() {
       {product.description && (
         <div className="mt-12">
           <h2 className="mb-4 text-xl font-semibold text-gray-900">상품 설명</h2>
-          <div
-            className="rich-content rounded-xl border border-gray-200 bg-white p-6 text-gray-700 text-sm"
-            dangerouslySetInnerHTML={{ __html: product.description }}
+          <IsolatedHtml
+            html={product.description}
+            plainClassName="rounded-xl border border-gray-200 bg-white p-6 text-gray-700 text-sm"
           />
         </div>
       )}
