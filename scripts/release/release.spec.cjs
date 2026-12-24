@@ -114,8 +114,8 @@ test('two-entry dump exact roles/env and autorestart checked', () => {
   assert.throws(() => checkDump([api(), front()], SHA, false));
 });
 test('existing frontend dump fingerprint is accepted and unexpected path refused', () => {
-  const previous = { name: 'labwise-web-c68c58b', pm_exec_path: '/home/ec2-user/labwise-frontend-releases/c68c58b/dist/server.js',
-    pm_cwd: '/home/ec2-user/labwise-frontend-releases/c68c58b/dist' };
+  const previous = { name: 'labwise-web-ab955f0', pm_exec_path: '/home/ec2-user/labwise-frontend-releases/ab955f0/dist/server.js',
+    pm_cwd: '/home/ec2-user/labwise-frontend-releases/ab955f0/dist' };
   checkDump([api(), previous], SHA, false);
   previous.pm_cwd = '/unexpected'; assert.throws(() => checkDump([api(), previous], SHA, false));
 });
@@ -176,8 +176,8 @@ test('current backend name cannot disguise an older executable',()=>{
   const row=api();row.pm2_env.pm_exec_path=API_BASE+'/releases/a5ec5ca/dist/main.js';
   assert.throws(()=>apiOf([row]));assert.throws(()=>checkDump([row,front()],SHA,true));
 });
-test('prior frontend is exactly c68c58b and an older valid-looking release is refused',()=>{
-  const previous={name:'labwise-web-c68c58b',pm_exec_path:RELEASE_BASE+'/c68c58b/dist/server.js',pm_cwd:RELEASE_BASE+'/c68c58b/dist'};
+test('prior frontend is exactly ab955f0 and an older valid-looking release is refused',()=>{
+  const previous={name:'labwise-web-ab955f0',pm_exec_path:RELEASE_BASE+'/ab955f0/dist/server.js',pm_cwd:RELEASE_BASE+'/ab955f0/dist'};
   checkDump([api(),previous],SHA,false);
   const legacy={name:'labwise-web-7c676bc',pm_exec_path:RELEASE_BASE+'/7c676bc/dist/server.js',pm_cwd:RELEASE_BASE+'/7c676bc/dist'};
   assert.throws(()=>checkDump([api(),legacy],SHA,false));
@@ -192,35 +192,42 @@ test('candidate build is manual and gates audit/security/types before canonical 
   assert(block.includes("if: inputs.operation == 'build'"));
 });
 
-// LW-20261216-004: previous frontend is c68c58b, started and saved by LW-20261214-002 (was 7377c5c, LW-20261213-005)
-const prevC68 = () => ({ name: 'labwise-web-c68c58b', pm_exec_path: RELEASE_BASE + '/c68c58b/dist/server.js', pm_cwd: RELEASE_BASE + '/c68c58b/dist' });
-test('previous frontend pin is the c68c58b fingerprint a709d25543a69429', async () => {
-  assert.equal(OLD_FP, 'a709d25543a69429');
+// LW-20261218-004: previous frontend is ab955f0, switched by LW-20261216-004 and confirmed by LW-20261223-003 (was c68c58b, LW-20261214-002)
+const frontAt = short => ({ name: 'labwise-web-' + short, pm_exec_path: RELEASE_BASE + '/' + short + '/dist/server.js', pm_cwd: RELEASE_BASE + '/' + short + '/dist' });
+const prevAb9 = () => ({ name: 'labwise-web-ab955f0', pm_exec_path: RELEASE_BASE + '/ab955f0/dist/server.js', pm_cwd: RELEASE_BASE + '/ab955f0/dist' });
+test('previous frontend pin is the ab955f0 fingerprint 6c476065ec7b1e6a', async () => {
+  assert.equal(OLD_FP, '6c476065ec7b1e6a');
   // independent recomputation with WebCrypto (not the helper's digest): sha256 over name, exec path and cwd joined by NUL, first 16 hex
-  const bytes = new TextEncoder().encode(['labwise-web-c68c58b', '/home/ec2-user/labwise-frontend-releases/c68c58b/dist/server.js', '/home/ec2-user/labwise-frontend-releases/c68c58b/dist'].join('\0'));
+  const bytes = new TextEncoder().encode(['labwise-web-ab955f0', '/home/ec2-user/labwise-frontend-releases/ab955f0/dist/server.js', '/home/ec2-user/labwise-frontend-releases/ab955f0/dist'].join('\0'));
   const independent = Buffer.from(await globalThis.crypto.subtle.digest('SHA-256', bytes)).toString('hex').slice(0, 16);
   assert.equal(independent, OLD_FP);
-  assert.equal(fingerprint(prevC68()), OLD_FP);
-  checkDump([api(), prevC68()], SHA, false);
+  assert.equal(fingerprint(prevAb9()), OLD_FP);
+  checkDump([api(), prevAb9()], SHA, false);
+  // the same rule reproduces the former pin, so only the identity changed
+  assert.equal(fingerprint(frontAt('c68c58b')), 'a709d25543a69429');
 });
 for (const [label, change] of [
+  ['the former c68c58b pin (a709d25543a69429)', () => frontAt('c68c58b')],
+  ['the ab955f0 name on the c68c58b files', row => ({ ...frontAt('c68c58b'), name: row.name })],
+  ['the ab955f0 name on the c68c58b script only', row => ({ ...row, pm_exec_path: frontAt('c68c58b').pm_exec_path })],
+  ['the c68c58b name on the ab955f0 files', row => ({ ...row, name: 'labwise-web-c68c58b' })],
   ['the former 7377c5c pin (df17a5383b14655a)', () => ({ name: 'labwise-web-7377c5c', pm_exec_path: RELEASE_BASE + '/7377c5c/dist/server.js', pm_cwd: RELEASE_BASE + '/7377c5c/dist' })],
-  ['the c68c58b name on the 7377c5c files', row => ({ ...row, pm_exec_path: RELEASE_BASE + '/7377c5c/dist/server.js', pm_cwd: RELEASE_BASE + '/7377c5c/dist' })],
+  ['the ab955f0 name on the 7377c5c files', row => ({ ...row, pm_exec_path: RELEASE_BASE + '/7377c5c/dist/server.js', pm_cwd: RELEASE_BASE + '/7377c5c/dist' })],
   ['the editor-align candidate bd0d789', () => ({ name: 'labwise-web-bd0d789', pm_exec_path: RELEASE_BASE + '/bd0d789/dist/server.js', pm_cwd: RELEASE_BASE + '/bd0d789/dist' })],
   ['the former d717aa5 pin', () => ({ name: 'labwise-web-d717aa5', pm_exec_path: RELEASE_BASE + '/d717aa5/dist/server.js', pm_cwd: RELEASE_BASE + '/d717aa5/dist' })],
-  ['a renamed process on the same files', row => ({ ...row, name: 'labwise-web-c68c58c' })],
-  ['the same name on another script', row => ({ ...row, pm_exec_path: RELEASE_BASE + '/c68c58b/dist/other.js' })],
-  ['the same name in another cwd', row => ({ ...row, pm_cwd: RELEASE_BASE + '/c68c58b' })],
+  ['a renamed process on the same files', row => ({ ...row, name: 'labwise-web-ab955f1' })],
+  ['the same name on another script', row => ({ ...row, pm_exec_path: RELEASE_BASE + '/ab955f0/dist/other.js' })],
+  ['the same name in another cwd', row => ({ ...row, pm_cwd: RELEASE_BASE + '/ab955f0' })],
   ['the candidate itself', () => ({ name: 'labwise-web-1234567', pm_exec_path: RELEASE_BASE + '/1234567/dist/server.js', pm_cwd: RELEASE_BASE + '/1234567/dist' })],
 ]) test('previous frontend fingerprint refuses ' + label, () => {
-  const row = change(prevC68());
+  const row = change(prevAb9());
   assert.notEqual(fingerprint(row), OLD_FP);
   assert.throws(() => checkDump([api(), row], SHA, false), /dump_previous/);
 });
 test('backend pin is unchanged by the frontend pin update', () => {
-  checkDump([api(), prevC68()], SHA, false);
-  for (const key of Object.keys(SAFE)) { const row = api(); row.pm2_env.env[key] = 'WRONG'; assert.throws(() => checkDump([row, prevC68()], SHA, false), /dump_api/); }
-  const moved = api(); moved.pm2_env.pm_cwd = '/elsewhere'; assert.throws(() => checkDump([moved, prevC68()], SHA, false), /dump_api/);
+  checkDump([api(), prevAb9()], SHA, false);
+  for (const key of Object.keys(SAFE)) { const row = api(); row.pm2_env.env[key] = 'WRONG'; assert.throws(() => checkDump([row, prevAb9()], SHA, false), /dump_api/); }
+  const moved = api(); moved.pm2_env.pm_cwd = '/elsewhere'; assert.throws(() => checkDump([moved, prevAb9()], SHA, false), /dump_api/);
 });
 
 // LW-20261214-001: Next 16.4.6 route-cache boundary (server/lib/route-cache-key.js, incremental-cache/file-system-cache.js)
@@ -454,7 +461,7 @@ test('serial: MemAvailable floor stays 320MiB and unreadable values are null, no
   for (const bad of ['', 'MemAvailable:   300 MB', 'MemAvailable: 1 kB\nMemAvailable: 999999 kB']) assert.throws(() => checkCapacity(info(bad)), /capacity_unreadable/);
 });
 test('serial: rollback alone accepts the interrupted serial state; commit does not', () => {
-  const stopped = () => { const r = { name: 'labwise-web-c68c58b', pid: 0, pm2_env: { status: 'stopped', pm_exec_path: RELEASE_BASE + '/c68c58b/dist/server.js', pm_cwd: RELEASE_BASE + '/c68c58b/dist' } }; return r; };
+  const stopped = () => { const r = { name: 'labwise-web-ab955f0', pid: 0, pm2_env: { status: 'stopped', pm_exec_path: RELEASE_BASE + '/ab955f0/dist/server.js', pm_cwd: RELEASE_BASE + '/ab955f0/dist' } }; return r; };
   assert.equal(releaseStateOk([api(), stopped()], SHA, 'rollback'), true);
   assert.equal(releaseStateOk([api(), stopped()], SHA, 'commit'), false);
   const online = stopped(); online.pm2_env.status = 'online';
@@ -578,7 +585,7 @@ module.exports = {
   start: (opts, cb) => {
     if (opts.name && opts.name.startsWith('labwise-web-') && S.start === 'never') { fs.writeFileSync(path.join(R, 'pending.json'), JSON.stringify({ op: 'start', opts })); return; }
     const d = load(); d.next = (d.next || 5000) + 1;
-    const isNew = opts.name !== 'labwise-web-c68c58b';
+    const isNew = opts.name !== 'labwise-web-ab955f0';
     d.procs.push({ name: opts.name, pid: d.next, status: 'online', autorestart: opts.autorestart !== false, script: opts.script, cwd: opts.cwd, env: opts.env, port: Number(opts.env.PORT), kind: isNew ? 'new' : 'old', health: isNew ? (S.newHealth || 'healthy') : 'healthy' });
     save(d); later(() => cb(null), S.startMs);
   },
@@ -590,15 +597,15 @@ const SIM_SHA = 'cc366343e4d729a7ed57904635730f612a2c4cd6', SIM_MANIFEST = 'b'.r
 function simBox() {
   const R = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'lw-serial-sim-')));
   const vhome = path.join(R, 'vhome'), pm2home = path.join(vhome, '.pm2');
-  for (const d of [pm2home, path.join(R, 'vtmp'), path.join(R, 'pm2'), path.join(vhome, 'labwise-frontend-releases/c68c58b/dist'), path.join(vhome, 'labwise-frontend-releases/cc36634/dist')]) fs.mkdirSync(d, { recursive: true });
-  fs.writeFileSync(path.join(vhome, 'labwise-frontend-releases/c68c58b/dist/server.js'), '');
+  for (const d of [pm2home, path.join(R, 'vtmp'), path.join(R, 'pm2'), path.join(vhome, 'labwise-frontend-releases/ab955f0/dist'), path.join(vhome, 'labwise-frontend-releases/cc36634/dist')]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(vhome, 'labwise-frontend-releases/ab955f0/dist/server.js'), '');
   fs.writeFileSync(path.join(vhome, 'labwise-frontend-releases/cc36634/dist/server.js'), '');
   fs.writeFileSync(path.join(pm2home, 'pm2.pid'), String(process.pid));
   fs.writeFileSync(path.join(R, 'pm2/package.json'), JSON.stringify({ version: '7.0.1' }));
   fs.writeFileSync(path.join(R, 'pm2/index.js'), SIM_PM2);
   fs.writeFileSync(path.join(R, 'preload.cjs'), SIM_PRELOAD);
   const apiRow = { name: API, pid: 4000, status: 'online', autorestart: true, script: API_BASE + '/releases/80e8a9b/dist/main.js', cwd: API_BASE, env: { ...SAFE }, port: 3000, kind: 'api', health: 'healthy' };
-  const oldRow = { name: 'labwise-web-c68c58b', pid: 4001, status: 'online', autorestart: true, script: RELEASE_BASE + '/c68c58b/dist/server.js', cwd: RELEASE_BASE + '/c68c58b/dist', env: { NODE_ENV: 'production', HOSTNAME: '127.0.0.1', PORT: '3001' }, port: 3001, kind: 'old', health: 'healthy' };
+  const oldRow = { name: 'labwise-web-ab955f0', pid: 4001, status: 'online', autorestart: true, script: RELEASE_BASE + '/ab955f0/dist/server.js', cwd: RELEASE_BASE + '/ab955f0/dist', env: { NODE_ENV: 'production', HOSTNAME: '127.0.0.1', PORT: '3001' }, port: 3001, kind: 'old', health: 'healthy' };
   fs.writeFileSync(path.join(R, 'daemon.json'), JSON.stringify({ next: 5000, procs: [apiRow, oldRow] }));
   const dump = JSON.stringify([apiRow, oldRow].map(x => ({ name: x.name, pm2_env: { name: x.name, status: 'online', autorestart: true, pm_exec_path: x.script, pm_cwd: x.cwd, env: x.env } })));
   fs.writeFileSync(path.join(pm2home, 'dump.pm2'), dump); fs.writeFileSync(path.join(pm2home, 'dump.pm2.bak'), dump);
@@ -622,18 +629,21 @@ simTest('normal switch prints SWITCHED, exits 0, releases the lock and never sav
   box.setMem(400 * 1024); const r = simRun(box, 'switch-serial');
   assert.equal(r.lines.length, 1); assert.deepEqual(r.out, { result: 'SWITCHED', changed: true, saved: false, mode: 'serial', recoveryRequired: false });
   assert.equal(r.status, 0); assert.equal(r.lockKept, false); assert.equal(r.marker, false); assert.equal(r.exec, '');
-  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-c68c58b:stopped,labwise-web-cc36634:online');
+  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-ab955f0:stopped,labwise-web-cc36634:online');
 });
-// LW-20261216-004: preflight accepts only the c68c58b previous frontend; nothing is touched otherwise.
+// LW-20261218-004: preflight accepts only the ab955f0 previous frontend; nothing is touched otherwise.
 const simPrevious = (box, change) => {
   const file = path.join(box.R, 'daemon.json'), d = JSON.parse(fs.readFileSync(file, 'utf8'));
   d.procs = d.procs.map(x => x.name === API ? x : change(x)); fs.writeFileSync(file, JSON.stringify(d));
   return d;
 };
 for (const [label, change] of [
+  ['the former c68c58b frontend', x => ({ ...x, name: 'labwise-web-c68c58b', script: RELEASE_BASE + '/c68c58b/dist/server.js', cwd: RELEASE_BASE + '/c68c58b/dist' })],
+  ['ab955f0 files under the c68c58b name', x => ({ ...x, name: 'labwise-web-c68c58b' })],
+  ['ab955f0 by name on another script in its own directory', x => ({ ...x, script: RELEASE_BASE + '/ab955f0/dist/other.js' })],
   ['the former 7377c5c frontend', x => ({ ...x, name: 'labwise-web-7377c5c', script: RELEASE_BASE + '/7377c5c/dist/server.js', cwd: RELEASE_BASE + '/7377c5c/dist' })],
-  ['c68c58b by name on another path', x => ({ ...x, script: RELEASE_BASE + '/7377c5c/dist/server.js' })],
-  ['c68c58b by name in another cwd', x => ({ ...x, cwd: RELEASE_BASE + '/c68c58b' })],
+  ['ab955f0 by name on another path', x => ({ ...x, script: RELEASE_BASE + '/7377c5c/dist/server.js' })],
+  ['ab955f0 by name in another cwd', x => ({ ...x, cwd: RELEASE_BASE + '/ab955f0' })],
   ['the candidate already running as the only frontend', x => ({ ...x, name: 'labwise-web-cc36634', script: RELEASE_BASE + '/cc36634/dist/server.js', cwd: RELEASE_BASE + '/cc36634/dist' })],
 ]) simTest('preflight refuses ' + label + ' as the previous frontend and changes nothing', box => {
   box.setMem(400 * 1024); const before = simPrevious(box, change);
@@ -641,20 +651,36 @@ for (const [label, change] of [
   assert.deepEqual([r.out.result, r.out.reason, r.out.recoveryRequired, r.status, r.lockKept, r.marker], ['HOLD', 'previous_state', false, 2, false, false]);
   assert.deepEqual(r.daemon.procs, before.procs); assert.equal(r.exec, '');
 });
+// Both saved PM2 lists must already hold ab955f0; a list left on c68c58b (before LW-20261223-003) refuses the switch.
+for (const file of ['dump.pm2', 'dump.pm2.bak']) simTest('preflight refuses ' + file + ' still saved with c68c58b and changes nothing', box => {
+  box.setMem(400 * 1024); const p = path.join(box.R, 'vhome/.pm2', file), before = fs.readFileSync(path.join(box.R, 'daemon.json'), 'utf8');
+  const stale = fs.readFileSync(p, 'utf8').replaceAll('ab955f0', 'c68c58b'); assert(stale.includes('labwise-web-c68c58b')); fs.writeFileSync(p, stale);
+  const r = simRun(box, 'switch-serial');
+  // the helper masks the inner dump_previous as release_unconfirmed; the unmodified lists pass in the normal switch test
+  assert.deepEqual([r.out.result, r.out.reason, r.out.phase, r.out.recoveryRequired, r.status, r.lockKept, r.marker], ['HOLD', 'release_unconfirmed', 'preflight', false, 2, false, false]);
+  assert.equal(JSON.stringify(r.daemon), before); assert.equal(fs.readFileSync(p, 'utf8'), stale); assert.equal(r.exec, '');
+});
+simTest('preflight refuses a stopped c68c58b entry beside ab955f0 and changes nothing', box => {
+  box.setMem(400 * 1024); const file = path.join(box.R, 'daemon.json'), d = JSON.parse(fs.readFileSync(file, 'utf8'));
+  d.procs.push({ ...d.procs.find(x => x.name === 'labwise-web-ab955f0'), name: 'labwise-web-c68c58b', pid: 0, status: 'stopped', script: RELEASE_BASE + '/c68c58b/dist/server.js', cwd: RELEASE_BASE + '/c68c58b/dist' });
+  fs.writeFileSync(file, JSON.stringify(d)); const r = simRun(box, 'switch-serial');
+  assert.deepEqual([r.out.result, r.out.reason, r.out.recoveryRequired, r.status, r.lockKept, r.marker], ['HOLD', 'previous_state', false, 2, false, false]);
+  assert.deepEqual(r.daemon.procs, d.procs); assert.equal(r.exec, '');
+});
 simTest('memory below 320MiB after stop restores the previous frontend and releases the lock', box => {
   box.setMem(320 * 1024 - 1); const r = simRun(box, 'switch-serial');
   assert.deepEqual([r.out.result, r.out.cause, r.out.recoveryRequired, r.status, r.lockKept, r.marker], ['ROLLED_BACK', 'capacity', false, 2, false, false]);
-  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-c68c58b:online');
+  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-ab955f0:online');
 });
 simTest('unhealthy candidate is deleted and the previous frontend restored', box => {
   box.setMem(400 * 1024); const r = simRun(box, 'switch-serial', { newHealth: 'unhealthy' });
   assert.deepEqual([r.out.result, r.out.cause, r.status, r.lockKept], ['ROLLED_BACK', 'check', 2, false]);
-  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-c68c58b:online');
+  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-ab955f0:online');
 });
 simTest('termination signal after stop restores, reports the signal, exits 2', box => {
   box.setMem(400 * 1024); const r = simRun(box, 'switch-serial', { signal: 'afterStop', startMs: 2000 });
   assert.deepEqual([r.out.result, r.out.cause, r.status, r.lockKept, r.marker], ['ROLLED_BACK', 'signal', 2, false, false]);
-  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-c68c58b:online');
+  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-ab955f0:online');
 });
 simTest('termination signal before stop changes nothing and releases the lock', box => {
   box.setMem(400 * 1024); const before = fs.readFileSync(path.join(box.R, 'daemon.json'), 'utf8');
@@ -698,7 +724,7 @@ simTest('a lock left without a marker refuses every run and stays', box => {
 simTest('parallel switch is unchanged: low memory holds at the probe and releases the lock', box => {
   box.setMem(100 * 1024); const r = simRun(box, 'switch');
   assert.deepEqual([r.out.result, r.out.reason, r.out.phase, r.status, r.lockKept, r.marker], ['HOLD', 'probe_capacity', 'probe', 2, false, false]);
-  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-c68c58b:online');
+  assert.equal(procState(r.daemon), 'labwise-api-80e8a9b:online,labwise-web-ab955f0:online');
 });
 simTest('if every timer stalls and the loop empties, exit is 2 with a no_result line, never a silent 0', box => {
   box.setMem(400 * 1024); const r = simRun(box, 'switch-serial', { start: 'never', stuck: [15_000, 55_000, 228_000] });
